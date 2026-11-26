@@ -146,9 +146,10 @@ describe('SandboxManager lifecycle, concurrency, and crash detection', () => {
     const p1 = manager.acquire(chat.id, abortController.signal);
     const p2 = manager.acquire(chat.id);
 
-    // Wait microtask for createSandbox to be invoked once
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(runtime.createSandbox).toHaveBeenCalledTimes(1);
+    // Wait for createSandbox to be invoked once cleanly regardless of event-loop load
+    await vi.waitFor(() => {
+      expect(runtime.createSandbox).toHaveBeenCalledTimes(1);
+    });
 
     abortController.abort();
     await expect(p1).rejects.toMatchObject({ name: 'AbortError' });

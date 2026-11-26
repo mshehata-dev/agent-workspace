@@ -139,6 +139,17 @@ describe('PreviewProxyService HTTP, root-asset, and WebSocket HMR integration', 
           res.end('console.log("vite-hmr-ready");');
           return;
         }
+        if (proxiedSubpath === '/backend-down') {
+          res.writeHead(502, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              code: 'BACKEND_RESPONSE_FAILED',
+              message:
+                'The backend sandbox host.docker.internal:59682 dropped the connection.',
+            }),
+          );
+          return;
+        }
         res.writeHead(200, { 'content-type': 'text/html' });
         res.end('<html><body>Mock Vite App</body></html>');
       });
@@ -227,14 +238,15 @@ describe('PreviewProxyService HTTP, root-asset, and WebSocket HMR integration', 
     expect(previewRes.headers.get('content-type')).toContain('text/html');
     const html = await previewRes.text();
     expect(html).toContain('color-scheme: dark');
-    expect(html).toContain('Starting sandbox preview');
+    expect(html).toContain('Starting your workspace');
+    expect(html).not.toMatch(/sandbox|container|dev server|port\s*8080/i);
 
     const assetRes = await fetch(`${baseUrl}/chats/${chat.id}/preview/assets/app.js`, {
       headers: { accept: 'application/javascript' },
     });
     expect(assetRes.status).toBe(502);
     expect(await assetRes.json()).toMatchObject({
-      message: 'Sandbox preview dev server is not listening yet',
+      message: 'App preview is not ready yet',
     });
   });
 
@@ -312,6 +324,27 @@ describe('PreviewProxyService HTTP, root-asset, and WebSocket HMR integration', 
       url: '/proxy/sbx-preview-1/8080/',
       host: 'localhost:8080',
       origin: 'http://localhost:8080',
+    });
+
+    // 5. Upstream OpenSandbox 502 BACKEND_RESPONSE_FAILED becomes calm 503 waiting HTML
+    const waitingRes = await fetch(
+      `${baseUrl}/chats/${chat.id}/preview/backend-down?__aw_theme=dark`,
+      { headers: { accept: 'text/html', 'sec-fetch-dest': 'iframe' } },
+    );
+    expect(waitingRes.status).toBe(503);
+    expect(waitingRes.headers.get('content-type')).toContain('text/html');
+    const waitingBody = await waitingRes.text();
+    expect(waitingBody).toContain('Preparing your app preview');
+    expect(waitingBody).not.toContain('BACKEND_RESPONSE_FAILED');
+    expect(waitingBody).not.toMatch(/sandbox|container|dev server|port\s*8080/i);
+
+    const assetDownRes = await fetch(
+      `${baseUrl}/chats/${chat.id}/preview/backend-down`,
+      { headers: { accept: '*/*' } },
+    );
+    expect(assetDownRes.status).toBe(502);
+    expect(await assetDownRes.json()).toMatchObject({
+      message: 'App preview is not ready yet',
     });
   });
 });

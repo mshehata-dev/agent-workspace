@@ -1,4 +1,4 @@
-import type { IncomingMessage } from 'node:http';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Socket } from 'node:net';
 import { Inject, Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
 import type { NextFunction, Request, Response } from 'express';
@@ -17,6 +17,13 @@ import {
 } from './preview-routing.js';
 import { SandboxManager } from './sandbox-manager.service.js';
 
+interface PreviewRequestContext {
+  chatId: string;
+  targetUrl: string;
+  resolvedTheme: PreviewTheme | null;
+  port: number;
+}
+
 /**
  * Reverse-proxies HTTP traffic and Vite HMR WebSocket upgrades from the API
  * origin into each chat's isolated OpenSandbox dev server (`localhost:8080`).
@@ -24,14 +31,48 @@ import { SandboxManager } from './sandbox-manager.service.js';
 @Injectable()
 export class PreviewProxyService implements OnModuleDestroy {
   private readonly logger = new Logger(PreviewProxyService.name);
-  private readonly proxy: ReturnType<typeof httpProxy.createProxyServer>;
+  private readonly proxy: httpProxy<IncomingMessage, ServerResponse>;
+  private readonly requestContext = new WeakMap<IncomingMessage, PreviewRequestContext>();
 
   constructor(@Inject(SandboxManager) private readonly sandboxManager: SandboxManager) {
-    this.proxy = httpProxy.createProxyServer({
+    this.proxy = httpProxy.createProxyServer<IncomingMessage, ServerResponse>({
       // Preserve path + explicitly rewrite Host header to satisfy Vite host checks.
       changeOrigin: false,
       ws: true,
       xfwd: false,
+      selfHandleResponse: true,
+    });
+
+    this.proxy.on('proxyRes', (proxyRes, req, res) => {
+      const expressRes = res as Response;
+      const meta = this.requestContext.get(req);
+      const status = proxyRes.statusCode ?? 502;
+      const contentType = String(proxyRes.headers['content-type'] ?? '').toLowerCase();
+
+      // OpenSandbox returns HTTP 502 JSON (`BACKEND_RESPONSE_FAILED`) when the
+      // container is healthy but no app server is listening on port 8080 yet.
+      const isUpstreamUnavailable =
+        status === 502 ||
+        status === 504 ||
+        (status === 503 && contentType.includes('application/json'));
+
+      if (isUpstreamUnavailable && meta && !expressRes.headersSent) {
+        proxyRes.resume();
+        this.respondNotReady(
+          req as Request,
+          expressRes,
+          meta.targetUrl,
+          meta.resolvedTheme,
+          'Preparing your app preview...',
+          'Your workspace is ready, and your app is starting up.',
+        );
+        return;
+      }
+
+      if (!expressRes.headersSent) {
+        expressRes.writeHead(status, proxyRes.headers);
+      }
+      proxyRes.pipe(expressRes);
     });
 
     // If Nest/Express already parsed req.body for a controller-matched route,
@@ -100,7 +141,7 @@ export class PreviewProxyService implements OnModuleDestroy {
       });
 
     if (!chatId) {
-      res.status(404).json({ message: 'No preview sandbox matched this request' });
+      res.status(404).json({ message: 'No active preview matched this request' });
       return;
     }
 
@@ -132,12 +173,18 @@ export class PreviewProxyService implements OnModuleDestroy {
     try {
       target = await this.sandboxManager.getPreviewTarget(chatId);
     } catch {
-      this.respondNotReady(req, res, targetUrl, resolvedTheme, 'Starting sandbox preview...');
+      this.respondNotReady(req, res, targetUrl, resolvedTheme, 'Starting your workspace...');
       return;
     }
 
     req.url = targetUrl;
     req.headers.host = `localhost:${target.port}`;
+    this.requestContext.set(req, {
+      chatId,
+      targetUrl,
+      resolvedTheme,
+      port: target.port,
+    });
 
     this.proxy.web(
       req,
@@ -163,8 +210,8 @@ export class PreviewProxyService implements OnModuleDestroy {
           res,
           targetUrl,
           resolvedTheme,
-          'Waiting for dev server in sandbox...',
-          `The sandbox container is ready, and we're waiting for a server on port ${target.port}.`,
+          'Preparing your app preview...',
+          'Your workspace is ready, and your app is starting up.',
         );
       },
     );
@@ -229,7 +276,7 @@ export class PreviewProxyService implements OnModuleDestroy {
     targetUrl: string,
     theme: PreviewTheme | null,
     title: string,
-    message = 'Preview refreshes automatically as soon as the container dev server responds.',
+    message = 'Preview updates automatically as soon as your app is ready.',
   ): void {
     const wantsHtml = isLikelyDocumentRequest({
       url: targetUrl,
@@ -249,7 +296,7 @@ export class PreviewProxyService implements OnModuleDestroy {
     }
 
     res.status(502).json({
-      message: 'Sandbox preview dev server is not listening yet',
+      message: 'App preview is not ready yet',
     });
   }
 }

@@ -142,6 +142,21 @@ export function renderWaitingHtml(params: {
     <meta http-equiv="refresh" content="2" />
     <title>${escapeHtml(params.title)}</title>
     <style>
+      @property --arc-start {
+        syntax: "<angle>";
+        inherits: false;
+        initial-value: 0deg;
+      }
+      @property --arc-end {
+        syntax: "<angle>";
+        inherits: false;
+        initial-value: 158deg;
+      }
+      @property --progress-dash-animation {
+        syntax: "*";
+        inherits: false;
+        initial-value: , progress-dash 3s ease-in-out infinite;
+      }
       body {
         margin: 0;
         min-height: 100vh;
@@ -159,23 +174,97 @@ export function renderWaitingHtml(params: {
         background: ${cardBg};
         text-align: center;
       }
-      .spinner {
-        width: 22px;
-        height: 22px;
+      progress.loading-spinner:indeterminate {
+        --_from: calc(90deg + var(--arc-start, 0deg));
+        --_to: calc(90deg + var(--arc-end, 158deg));
+        --size: 24px;
+        --thickness: 2.5px;
+        --spinner-color: ${fg};
+        --track-color: ${border};
+        --spinner-duration: 1.5s;
+        --_used-spinner-duration: var(--spinner-duration);
+
+        display: block;
+        width: var(--size);
+        height: var(--size);
         margin: 0 auto 12px;
-        border-radius: 999px;
-        border: 2px solid ${border};
-        border-top-color: ${fg};
-        animation: spin 0.9s linear infinite;
+        border-radius: 50%;
+        appearance: none;
+        background: conic-gradient(
+            from var(--_from),
+            var(--spinner-color) calc(var(--_to) - var(--_from)),
+            transparent 0
+          )
+          var(--track-color);
+        animation:
+          progress-spin var(--_used-spinner-duration) linear infinite
+          var(--progress-dash-animation, );
       }
-      @keyframes spin { to { transform: rotate(360deg); } }
+      progress.loading-spinner:indeterminate::-webkit-progress-bar,
+      progress.loading-spinner:indeterminate::-webkit-progress-value,
+      progress.loading-spinner:indeterminate::-moz-progress-bar,
+      progress.loading-spinner:indeterminate::slider-fill {
+        display: none;
+        background: none;
+      }
+      @supports (background-clip: border-area) {
+        progress.loading-spinner:indeterminate {
+          background-clip: border-area;
+          border: var(--thickness) solid transparent;
+          background-origin: border-box;
+        }
+      }
+      @supports not (background-clip: border-area) {
+        progress.loading-spinner:indeterminate {
+          --clip-boundary: calc(100% - var(--thickness));
+          mask-image: radial-gradient(
+            farthest-side,
+            transparent var(--clip-boundary),
+            black var(--clip-boundary)
+          );
+          border: 0;
+        }
+      }
+      @media (forced-colors: active) {
+        progress.loading-spinner:indeterminate {
+          forced-color-adjust: none;
+          --spinner-color: CanvasText;
+          --track-color: Canvas;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        progress.loading-spinner:indeterminate {
+          --_used-spinner-duration: 6s;
+          --progress-dash-animation: ;
+          --arc-end: 158deg;
+        }
+      }
+      @keyframes progress-spin {
+        to {
+          rotate: 1turn;
+        }
+      }
+      @keyframes progress-dash {
+        from {
+          --arc-start: 0deg;
+          --arc-end: 3deg;
+        }
+        50% {
+          --arc-start: 100deg;
+          --arc-end: 358deg;
+        }
+        to {
+          --arc-start: 360deg;
+          --arc-end: 363deg;
+        }
+      }
       h1 { font-size: 14px; font-weight: 600; margin: 0 0 6px; }
       p { font-size: 12.5px; color: ${muted}; margin: 0; line-height: 1.45; }
     </style>
   </head>
   <body>
     <main class="card">
-      <div class="spinner" aria-hidden="true"></div>
+      <progress aria-label="${escapeHtml(params.title)}" class="loading-spinner"></progress>
       <h1>${escapeHtml(params.title)}</h1>
       <p>${escapeHtml(params.message)}</p>
     </main>

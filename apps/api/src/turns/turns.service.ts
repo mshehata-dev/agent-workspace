@@ -65,6 +65,16 @@ interface ActiveTurnExecution {
 }
 
 const RUNNING_STATUSES: TurnStatus[] = ['STARTING_SANDBOX', 'RUNNING'];
+const STOP_LOCK_WAIT_MS = 2_500;
+const STOPPED_USAGE_WAIT_MS = 200;
+const STOPPED_SESSION_WAIT_MS = 1_000;
+
+function raceWithTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | null> {
+  return Promise.race([
+    promise.catch(() => null),
+    new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs)),
+  ]);
+}
 
 /**
  * Orchestrates turn execution state machine (`STARTING_SANDBOX` -> `RUNNING`
@@ -227,30 +237,36 @@ export class TurnsService implements OnModuleInit, OnModuleDestroy {
     const execution = this.createExecution(createdTurn.id, chatId);
     this.activeTurnsByChat.set(chatId, execution);
 
-    const priorDbMessages = await this.database.db
-      .select()
-      .from(messages)
-      .where(eq(messages.chatId, chatId))
-      .orderBy(asc(messages.createdAt));
+    try {
+      const priorDbMessages = await this.database.db
+        .select()
+        .from(messages)
+        .where(eq(messages.chatId, chatId))
+        .orderBy(asc(messages.createdAt));
 
-    const sseStream = await this.streamsService.createStream(streamId, () =>
-      this.buildTurnUiStream({
-        execution,
-        turn: createdTurn,
-        harnessId,
-        model,
-        originalMessages: incomingMessages,
-        userMessage: lastMessage,
-        priorDbMessages,
-      }).pipeThrough(new JsonToSseTransformStream()),
-    );
+      const sseStream = await this.streamsService.createStream(streamId, () =>
+        this.buildTurnUiStream({
+          execution,
+          turn: createdTurn,
+          harnessId,
+          model,
+          originalMessages: incomingMessages,
+          userMessage: lastMessage,
+          priorDbMessages,
+        }).pipeThrough(new JsonToSseTransformStream()),
+      );
 
-    if (!sseStream) {
+      if (!sseStream) {
+        throw new Error('Failed to initialize resumable UI stream');
+      }
+
+      await this.streamsService.pipeToExpressResponse(sseStream, res);
+    } catch (error) {
       this.cleanupExecution(execution);
-      throw new Error('Failed to initialize resumable UI stream');
+      const message = formatTurnErrorMessage(error, 'Failed to start response stream');
+      await this.finalizeFailedTurn(createdTurn, message).catch(() => undefined);
+      throw error;
     }
-
-    await this.streamsService.pipeToExpressResponse(sseStream, res);
   }
 
   async handleAnswerRequest(
@@ -353,6 +369,32 @@ export class TurnsService implements OnModuleInit, OnModuleDestroy {
     if (active) {
       active.stopRequested = true;
       active.abortController.abort(new Error('Stopped by user'));
+      if (active.session) {
+        void active.session.stop().catch(() => undefined);
+      }
+
+      await Promise.race([
+        active.completionPromise,
+        new Promise<void>((resolve) => setTimeout(resolve, STOP_LOCK_WAIT_MS)),
+      ]);
+
+      // Ensure turn lock is released before returning so follow-up messages never 409.
+      if (this.activeTurnsByChat.get(chatId) === active) {
+        const latest = await this.getLatestTurn(chatId);
+        if (latest && latest.id === active.turnId && latest.endedAt === null) {
+          await this.finalizeLatestAssistantDanglingTools(
+            chatId,
+            active.turnId,
+            'Stopped by user',
+          ).catch(() => undefined);
+          await this.finalizeStoppedTurn(latest).catch(() => undefined);
+        }
+        // Fence after finalizing so late background stream shutdown cannot overwrite a follow-up turn.
+        this.fencedTurnIds.add(active.turnId);
+        this.cleanupExecution(active);
+        void this.sandboxManager.cleanupOrphanedBridge(chatId).catch(() => undefined);
+      }
+
       return { stopped: true, turnId: active.turnId };
     }
 
@@ -561,6 +603,12 @@ export class TurnsService implements OnModuleInit, OnModuleDestroy {
           execution.agent = agent;
           execution.session = agentSession;
 
+          if (execution.abortController.signal.aborted || execution.stopRequested) {
+            await raceWithTimeout(agentSession.stop(), STOPPED_SESSION_WAIT_MS);
+            await this.finalizeStoppedTurn(turn);
+            return;
+          }
+
           const priorContextPrefix =
             !agentSession.isResume && priorDbMessages.length > 1
               ? buildPriorContextSummary(priorDbMessages, userMessage.id)
@@ -572,6 +620,12 @@ export class TurnsService implements OnModuleInit, OnModuleDestroy {
             workspaceDir: env.SANDBOX_WORKSPACE_DIR,
             priorContextPrefix,
           });
+
+          if (execution.abortController.signal.aborted || execution.stopRequested) {
+            await raceWithTimeout(agentSession.stop(), STOPPED_SESSION_WAIT_MS);
+            await this.finalizeStoppedTurn(turn);
+            return;
+          }
 
           const result = await agent.stream({
             session: agentSession,
@@ -592,16 +646,8 @@ export class TurnsService implements OnModuleInit, OnModuleDestroy {
               this.logger.warn(`Turn ${turn.id} stream error: ${msg}`);
               return msg;
             },
-            messageMetadata: ({ part }) => {
-              if (part.type === 'start' || part.type === 'finish') {
-                return {
-                  turnId: turn.id,
-                  harness: harnessId,
-                  model,
-                };
-              }
-              return undefined;
-            },
+            messageMetadata: ({ part }) =>
+              this.buildStreamMessageMetadata(turn, part.type),
             onStepEnd: async ({ responseMessage }) => {
               await this.persistAssistantMessage(execution.chatId, turn.id, responseMessage);
             },
@@ -626,7 +672,7 @@ export class TurnsService implements OnModuleInit, OnModuleDestroy {
           writer.merge(this.trackUiStream(uiStream, execution));
         } catch (error) {
           if (agentSession) {
-            await agentSession.stop().catch(() => undefined);
+            await raceWithTimeout(agentSession.stop(), STOPPED_SESSION_WAIT_MS);
           }
           if (execution.stopRequested || execution.abortController.signal.aborted) {
             await this.finalizeStoppedTurn(turn);
@@ -722,16 +768,8 @@ export class TurnsService implements OnModuleInit, OnModuleDestroy {
               this.logger.warn(`Turn continuation ${turn.id} error: ${msg}`);
               return msg;
             },
-            messageMetadata: ({ part }) => {
-              if (part.type === 'start' || part.type === 'finish') {
-                return {
-                  turnId: turn.id,
-                  harness: turn.harness,
-                  model: turn.model,
-                };
-              }
-              return undefined;
-            },
+            messageMetadata: ({ part }) =>
+              this.buildStreamMessageMetadata(turn, part.type),
             onStepEnd: async ({ responseMessage }) => {
               await this.persistAssistantMessage(execution.chatId, turn.id, responseMessage);
             },
@@ -756,7 +794,7 @@ export class TurnsService implements OnModuleInit, OnModuleDestroy {
           writer.merge(this.trackUiStream(uiStream, execution));
         } catch (error) {
           if (agentSession) {
-            await agentSession.stop().catch(() => undefined);
+            await raceWithTimeout(agentSession.stop(), STOPPED_SESSION_WAIT_MS);
           }
           if (execution.stopRequested || execution.abortController.signal.aborted) {
             await this.finalizeStoppedTurn(turn);
@@ -828,17 +866,25 @@ export class TurnsService implements OnModuleInit, OnModuleDestroy {
     } = params;
 
     if (this.isTurnFenced(turn.id)) {
-      await agentSession.stop().catch(() => undefined);
+      await raceWithTimeout(agentSession.stop(), STOPPED_SESSION_WAIT_MS);
       return;
     }
 
-    const segmentUsage = await this.extractNormalizedUsage(turn.model, totalUsagePromise);
+    const isStopped =
+      execution.stopRequested || isAborted || outcome?.status === 'aborted';
+    const isFailed = !isStopped && outcome?.status === 'failed';
+
+    const segmentUsage = isStopped
+      ? await raceWithTimeout(
+          this.extractNormalizedUsage(turn.model, totalUsagePromise),
+          STOPPED_USAGE_WAIT_MS,
+        )
+      : await this.extractNormalizedUsage(turn.model, totalUsagePromise);
     const totalUsage = mergeTurnUsage(turn.usageJson, segmentUsage, turn.model);
 
     if (
-      !execution.stopRequested &&
-      !isAborted &&
-      outcome?.status !== 'failed' &&
+      !isStopped &&
+      !isFailed &&
       agentSession.hasUnfinishedTurn()
     ) {
       const pendingQuestion = extractPendingQuestion(responseMessage, turn.id);
@@ -882,13 +928,17 @@ export class TurnsService implements OnModuleInit, OnModuleDestroy {
     }
 
     try {
-      const resumeState = await agentSession.stop();
-      if (!this.isTurnFenced(turn.id)) {
+      const resumeState = isStopped
+        ? await raceWithTimeout(agentSession.stop(), STOPPED_SESSION_WAIT_MS)
+        : await agentSession.stop();
+      if (resumeState && !this.isTurnFenced(turn.id)) {
         await this.sandboxManager.updateHarnessSessionState({
           chatId: execution.chatId,
           agentSessionId: agentSession.sessionId,
           harnessResumeState: resumeState as unknown as Record<string, unknown>,
         });
+      } else if (isStopped && !resumeState) {
+        void this.sandboxManager.cleanupOrphanedBridge(execution.chatId).catch(() => undefined);
       }
     } catch (error) {
       this.logger.warn(
@@ -908,10 +958,6 @@ export class TurnsService implements OnModuleInit, OnModuleDestroy {
       pausedDurationMs: turn.pausedDurationMs,
     });
 
-    const isStopped =
-      execution.stopRequested || isAborted || outcome?.status === 'aborted';
-    const isFailed = !isStopped && outcome?.status === 'failed';
-
     const finalizedParts =
       isStopped || isFailed
         ? finalizeDanglingToolParts(
@@ -920,21 +966,23 @@ export class TurnsService implements OnModuleInit, OnModuleDestroy {
           )
         : ((responseMessage.parts ?? []) as unknown[]);
 
-    await this.persistAssistantMessage(
-      execution.chatId,
-      turn.id,
-      {
-        ...responseMessage,
-        parts: finalizedParts as UIMessage['parts'],
-      },
-      {
-        turnId: turn.id,
-        harness: turn.harness,
-        model: turn.model,
-        ...(activeDurationMs != null ? { activeDurationMs } : {}),
-        ...(totalUsage ? { usage: totalUsage } : {}),
-      },
-    );
+    if (!isStopped || finalizedParts.length > 0) {
+      await this.persistAssistantMessage(
+        execution.chatId,
+        turn.id,
+        {
+          ...responseMessage,
+          parts: finalizedParts as UIMessage['parts'],
+        },
+        {
+          turnId: turn.id,
+          harness: turn.harness,
+          model: turn.model,
+          ...(activeDurationMs != null ? { activeDurationMs } : {}),
+          ...(totalUsage ? { usage: totalUsage } : {}),
+        },
+      );
+    }
 
     if (isStopped) {
       await this.finalizeStoppedTurn(turn, totalUsage, endedAt);
@@ -1070,6 +1118,35 @@ export class TurnsService implements OnModuleInit, OnModuleDestroy {
       .orderBy(desc(turns.startedAt))
       .limit(1);
     return latest ?? null;
+  }
+
+  private buildStreamMessageMetadata(
+    turn: Pick<TurnRow, 'id' | 'harness' | 'model' | 'startedAt' | 'pausedDurationMs'>,
+    partType: string,
+  ): Record<string, unknown> | undefined {
+    if (partType === 'start') {
+      return {
+        turnId: turn.id,
+        harness: turn.harness,
+        model: turn.model,
+      };
+    }
+
+    if (partType === 'finish') {
+      const activeDurationMs = computeActiveDurationMs({
+        startedAt: turn.startedAt,
+        endedAt: new Date(),
+        pausedDurationMs: turn.pausedDurationMs,
+      });
+      return {
+        turnId: turn.id,
+        harness: turn.harness,
+        model: turn.model,
+        ...(activeDurationMs != null ? { activeDurationMs } : {}),
+      };
+    }
+
+    return undefined;
   }
 
   private async extractNormalizedUsage(

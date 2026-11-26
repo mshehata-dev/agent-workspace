@@ -606,4 +606,104 @@ describe('TurnsController & TurnsService E2E state machine (Postgres + Redis)', 
     expect(qPart?.['state']).toBe('output-error');
     expect(qPart?.['errorText']).toBe('Stopped by user');
   });
+
+  it('releases lock cleanly after POST /stop even when agentSession.stop() and totalUsage hang', async () => {
+    const chat = await createTestChat('Slow Stop Unlock');
+    stubAcquire(chat.id);
+    vi.spyOn(harnessAuth, 'validateCredentialsForHarness').mockReturnValue(undefined);
+    const cleanupSpy = vi.spyOn(sandboxManager, 'cleanupOrphanedBridge').mockResolvedValue(undefined);
+
+    const mockSession: Partial<HarnessAgentSession> = {
+      sessionId: 'harness-sess-slow-stop',
+      isResume: false,
+      hasUnfinishedTurn: () => false,
+      stop: vi
+        .fn()
+        .mockImplementationOnce(() => new Promise(() => undefined))
+        .mockResolvedValue({ harnessId: 'claude-code', type: 'resume-session' }),
+    };
+
+    let callNum = 0;
+    const mockAgent = {
+      tools: {},
+      stream: vi.fn().mockImplementation(async ({ abortSignal }: { abortSignal: AbortSignal }) => {
+        callNum += 1;
+        if (callNum === 1) {
+          return {
+            totalUsage: new Promise(() => undefined),
+            stream: new ReadableStream({
+              start(controller) {
+                controller.enqueue({ type: 'start' });
+                abortSignal.addEventListener(
+                  'abort',
+                  () => {
+                    controller.enqueue({ type: 'abort', reason: 'Stopped by user' });
+                    controller.close();
+                  },
+                  { once: true },
+                );
+              },
+            }),
+          };
+        }
+        return {
+          totalUsage: Promise.resolve({ inputTokens: 100, outputTokens: 20 }),
+          stream: new ReadableStream({
+            start(controller) {
+              controller.enqueue({ type: 'start' });
+              controller.enqueue({ type: 'start-step', request: {}, warnings: [] });
+              controller.enqueue({ type: 'text-start', id: 't-next' });
+              controller.enqueue({ type: 'text-delta', id: 't-next', text: 'AGAIN_OK' });
+              controller.enqueue({ type: 'text-end', id: 't-next' });
+              controller.enqueue({
+                type: 'finish-step',
+                finishReason: 'stop',
+                usage: { inputTokens: 100, outputTokens: 20 },
+                response: { id: 'resp-again', modelId: 'claude-sonnet-5-5', timestamp: new Date() },
+              });
+              controller.enqueue({
+                type: 'finish',
+                finishReason: 'stop',
+                totalUsage: { inputTokens: 100, outputTokens: 20 },
+              });
+              controller.close();
+            },
+          }),
+        };
+      }),
+    } as unknown as HarnessAgent;
+
+    vi.spyOn(harnessService, 'createAgent').mockReturnValue(mockAgent);
+    vi.spyOn(harnessService, 'createOrResumeSession').mockResolvedValue(
+      mockSession as HarnessAgentSession,
+    );
+
+    const streamPromise = fetch(`${baseUrl}/chats/${chat.id}/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        messages: [{ id: 'us1', role: 'user', parts: [{ type: 'text', text: 'Build CV' }] }],
+      }),
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 120));
+
+    // POST /stop resolves promptly without hanging on slow session cleanup
+    const stopRes = await fetch(`${baseUrl}/chats/${chat.id}/stop`, { method: 'POST' });
+    expect(stopRes.status).toBe(201);
+    expect(cleanupSpy).toHaveBeenCalledWith(chat.id);
+
+    // Sending "again" immediately after Stop resolves must NOT hit 409 Conflict
+    const againRes = await fetch(`${baseUrl}/chats/${chat.id}/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        messages: [{ id: 'us2', role: 'user', parts: [{ type: 'text', text: 'again' }] }],
+      }),
+    });
+    expect(againRes.status).toBe(200);
+    expect(await againRes.text()).toContain('AGAIN_OK');
+
+    await streamPromise.then((r) => r.text()).catch(() => undefined);
+  });
 });
