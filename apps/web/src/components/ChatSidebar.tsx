@@ -26,7 +26,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip';
-import { formatCostUsd, formatSandboxStatusLabel } from '@/lib/humanize';
+import { formatSandboxStatusLabel } from '@/lib/humanize';
 import { cn } from '@/lib/utils';
 import { ConfirmDialog } from './ConfirmDialog';
 
@@ -211,12 +211,6 @@ export function ChatSidebar({
                             <span className="inline-flex shrink-0 whitespace-nowrap items-center rounded-full border border-border/70 bg-secondary/80 px-2 py-0.5 text-[10px] font-medium text-secondary-foreground">
                               {harnessLabel}
                             </span>
-
-                            {typeof chat.totalCostUsd === 'number' && chat.totalCostUsd > 0 && (
-                              <span className="inline-flex shrink-0 whitespace-nowrap items-center rounded-full border border-border/60 bg-background/70 px-1.5 py-0.5 text-[10px] font-mono text-muted-foreground">
-                                {formatCostUsd(chat.totalCostUsd)}
-                              </span>
-                            )}
 
                             {chat.sandboxStatus === 'stopped' && (
                               <span className="inline-flex shrink-0 whitespace-nowrap items-center rounded-full border border-border/60 bg-muted px-2 py-0.5 text-[10px] font-medium text-muted-foreground">

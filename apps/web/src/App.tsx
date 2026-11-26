@@ -10,42 +10,40 @@ import {
   HARNESS_CATALOG,
   type ChatDetailDto,
   type ChatSummaryDto,
-  type MessageDto,
+  type HarnessId,
   type SandboxDto,
-  type TurnUsage,
   type WorkspaceFileContentDto,
   type WorkspaceFileNode,
 } from '@agent-workspace/shared';
+import type { UIMessage } from 'ai';
 import {
-  FileCode2,
-  Folder,
+  Check,
   KeyRound,
   Monitor,
   Moon,
   PanelLeft,
   PanelRight,
   Plus,
-  RefreshCw,
-  RotateCcw,
   Sparkles,
   Sun,
 } from 'lucide-react';
+import { ChatPane } from '@/components/ChatPane';
 import { ChatSidebar } from '@/components/ChatSidebar';
-import { ConfirmDialog } from '@/components/ConfirmDialog';
+import { WorkspacePanel } from '@/components/WorkspacePanel';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
 import {
   Tooltip,
   TooltipContent,
   TooltipProvider,
   TooltipTrigger,
 } from '@/components/ui/tooltip';
-import { apiClient, type HarnessesCatalogResponse } from '@/lib/api';
-import {
-  formatCompactTokens,
-  formatCostUsd,
-  formatSandboxStatusLabel,
-  formatTreeNodeName,
-  sanitizeUserError,
-} from '@/lib/humanize';
+import { ApiError, apiClient, type HarnessesCatalogResponse } from '@/lib/api';
+import { sanitizeUserError } from '@/lib/humanize';
 import { useTheme, type ThemePreference } from '@/lib/theme';
 import { cn } from '@/lib/utils';
 
@@ -119,42 +117,6 @@ function isSameSandboxState(a: SandboxDto | null, b: SandboxDto | null): boolean
   );
 }
 
-function extractMessageText(message: MessageDto): string {
-  const texts: string[] = [];
-  for (const part of message.parts) {
-    if (
-      part &&
-      typeof part === 'object' &&
-      'type' in part &&
-      part.type === 'text' &&
-      'text' in part &&
-      typeof part.text === 'string'
-    ) {
-      texts.push(part.text);
-    }
-  }
-  return texts.join('\n').trim();
-}
-
-function readMessageTelemetry(metadata: Record<string, unknown> | null): {
-  activeDurationMs: number | null;
-  totalTokens: number;
-  costUsd: number;
-} {
-  if (!metadata) return { activeDurationMs: null, totalTokens: 0, costUsd: 0 };
-  const activeDurationMs =
-    typeof metadata.activeDurationMs === 'number' ? metadata.activeDurationMs : null;
-  const usage =
-    metadata.usage && typeof metadata.usage === 'object'
-      ? (metadata.usage as Partial<TurnUsage>)
-      : null;
-  const totalTokens = usage
-    ? (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0)
-    : 0;
-  const costUsd = typeof usage?.costUsd === 'number' ? usage.costUsd : 0;
-  return { activeDurationMs, totalTokens, costUsd };
-}
-
 export function App() {
   const { preference, resolvedTheme, setPreference } = useTheme();
 
@@ -208,14 +170,23 @@ export function App() {
     useState<WorkspaceFileContentDto | null>(null);
   const [fileContentLoading, setFileContentLoading] = useState(false);
   const [fileContentError, setFileContentError] = useState<string | null>(null);
-  const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
+  const [verifyingSandbox, setVerifyingSandbox] = useState(false);
   const [resettingSandbox, setResettingSandbox] = useState(false);
 
+  const filesRefreshTimerRef = useRef<number | null>(null);
   const dragStateRef = useRef<{
     pane: 'sidebar' | 'workspace';
     startX: number;
     startWidth: number;
   } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (filesRefreshTimerRef.current !== null) {
+        window.clearTimeout(filesRefreshTimerRef.current);
+      }
+    };
+  }, []);
 
   // Track viewport width + keyboard shortcuts for layout toggling (Cmd/Ctrl+B and Cmd/Ctrl+\).
   useEffect(() => {
@@ -510,6 +481,7 @@ export function App() {
       if (chatId === activeChatId && chatDetail?.chat.id === chatId) return;
       setActiveChatId(chatId);
       persistActiveChatId(chatId);
+      setFiles([]);
       setSelectedFilePath(null);
       setSelectedFileContent(null);
       setFileContentError(null);
@@ -552,7 +524,16 @@ export function App() {
 
   const handleDeleteChat = useCallback(
     async (chatId: string) => {
-      await apiClient.deleteChat(chatId);
+      try {
+        await apiClient.deleteChat(chatId);
+      } catch (err) {
+        if (!(err instanceof ApiError && err.status === 404)) {
+          setAppError(
+            err instanceof Error ? err.message : 'Failed to delete conversation',
+          );
+          return;
+        }
+      }
       const updatedList = await refreshChats();
       if (activeChatId === chatId) {
         const nextId = updatedList[0]?.id ?? null;
@@ -593,6 +574,79 @@ export function App() {
     [activeChatId],
   );
 
+  const handleTurnFinished = useCallback(async () => {
+    if (!activeChatId) return;
+    await Promise.all([refreshChats(), loadChatDetail(activeChatId)]);
+  }, [activeChatId, loadChatDetail, refreshChats]);
+
+  const handleToolActivity = useCallback(() => {
+    if (!activeChatId) return;
+    if (filesRefreshTimerRef.current !== null) {
+      window.clearTimeout(filesRefreshTimerRef.current);
+    }
+    filesRefreshTimerRef.current = window.setTimeout(() => {
+      void refreshWorkspaceFiles(activeChatId);
+    }, 800);
+  }, [activeChatId, refreshWorkspaceFiles]);
+
+  const handleHarnessSettingsChange = useCallback(
+    async (harness: HarnessId, model: string) => {
+      if (!activeChatId) return;
+      setChats((prev) =>
+        prev.map((c) =>
+          c.id === activeChatId
+            ? { ...c, defaultHarness: harness, defaultModel: model }
+            : c,
+        ),
+      );
+      setChatDetail((prev) =>
+        prev && prev.chat.id === activeChatId
+          ? {
+              ...prev,
+              chat: {
+                ...prev.chat,
+                defaultHarness: harness,
+                defaultModel: model,
+              },
+            }
+          : prev,
+      );
+      try {
+        const updated = await apiClient.updateChat(activeChatId, {
+          defaultHarness: harness,
+          defaultModel: model,
+        });
+        setChats((prev) => prev.map((c) => (c.id === activeChatId ? updated : c)));
+        setChatDetail((prev) =>
+          prev && prev.chat.id === activeChatId
+            ? { ...prev, chat: updated }
+            : prev,
+        );
+      } catch {
+        // Explicit harness + model also accompany every turn submission
+      }
+    },
+    [activeChatId],
+  );
+
+  const handleVerifySandbox = useCallback(async () => {
+    if (!activeChatId) return;
+    setVerifyingSandbox(true);
+    try {
+      const next = await apiClient.getSandboxStatus(activeChatId);
+      syncSandboxState(activeChatId, next);
+      if (next?.status === 'ready') {
+        await refreshWorkspaceFiles(activeChatId);
+      }
+    } catch (err) {
+      setAppError(
+        err instanceof Error ? err.message : 'Failed to inspect project workspace',
+      );
+    } finally {
+      setVerifyingSandbox(false);
+    }
+  }, [activeChatId, refreshWorkspaceFiles, syncSandboxState]);
+
   const handleResetSandbox = useCallback(async () => {
     if (!activeChatId) return;
     setResettingSandbox(true);
@@ -604,12 +658,21 @@ export function App() {
       await Promise.all([refreshChats(), refreshWorkspaceFiles(activeChatId)]);
     } catch (err) {
       setAppError(
-        err instanceof Error ? err.message : 'Failed to restart project environment',
+        err instanceof Error ? err.message : 'Failed to restart project workspace',
       );
     } finally {
       setResettingSandbox(false);
     }
   }, [activeChatId, refreshChats, refreshWorkspaceFiles, syncSandboxState]);
+
+  const initialUiMessages: UIMessage[] = chatDetail
+    ? chatDetail.messages.map((m) => ({
+        id: m.id,
+        role: m.role,
+        parts: m.parts as UIMessage['parts'],
+        metadata: m.metadata ?? undefined,
+      }))
+    : [];
 
   const apiConfigured = harnessesInfo?.configured ?? true;
   const activeHarnessLabel = chatDetail
@@ -708,53 +771,65 @@ export function App() {
                   {activeHarnessLabel}
                 </span>
               )}
-
-              {chatDetail && (chatDetail.chat.totalCostUsd ?? 0) > 0 && (
-                <span className="hidden shrink-0 whitespace-nowrap rounded-full border border-border/70 bg-muted/65 px-2.5 py-0.5 text-[11px] font-mono text-muted-foreground lg:inline-flex">
-                  {formatCostUsd(chatDetail.chat.totalCostUsd ?? 0)}
-                </span>
-              )}
             </div>
 
             <div className="flex shrink-0 items-center gap-1.5">
-              {/* 3-state theme toggle (System / Light / Dark) */}
-              <div
-                role="group"
-                aria-label="Color theme"
-                className="inline-flex items-center rounded-full border border-border/70 bg-muted/65 p-0.5"
-              >
-                {(
-                  [
-                    { id: 'system', label: systemThemeLabel, icon: Monitor },
-                    { id: 'light', label: 'Light theme', icon: Sun },
-                    { id: 'dark', label: 'Dark theme', icon: Moon },
-                  ] as const satisfies ReadonlyArray<{
-                    id: ThemePreference;
-                    label: string;
-                    icon: typeof Sun;
-                  }>
-                ).map(({ id, label, icon: Icon }) => (
-                  <Tooltip key={id}>
-                    <TooltipTrigger asChild>
+              {/* Compact dropdown theme switcher */}
+              <DropdownMenu>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <DropdownMenuTrigger asChild>
                       <button
                         type="button"
-                        aria-label={label}
-                        aria-pressed={preference === id}
-                        onClick={() => setPreference(id)}
-                        className={cn(
-                          'inline-flex size-6.5 items-center justify-center rounded-full transition-all',
-                          preference === id
-                            ? 'bg-card text-foreground shadow-xs'
-                            : 'text-muted-foreground hover:text-foreground',
-                        )}
+                        aria-label="Color theme"
+                        className="inline-flex size-8 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
                       >
-                        <Icon className="size-3.5" aria-hidden="true" />
+                        {preference === 'light' ? (
+                          <Sun className="size-4" aria-hidden="true" />
+                        ) : preference === 'dark' ? (
+                          <Moon className="size-4" aria-hidden="true" />
+                        ) : (
+                          <Monitor className="size-4" aria-hidden="true" />
+                        )}
                       </button>
-                    </TooltipTrigger>
-                    <TooltipContent side="bottom">{label}</TooltipContent>
-                  </Tooltip>
-                ))}
-              </div>
+                    </DropdownMenuTrigger>
+                  </TooltipTrigger>
+                  <TooltipContent side="bottom">
+                    {preference === 'system'
+                      ? systemThemeLabel
+                      : preference === 'light'
+                        ? 'Light theme'
+                        : 'Dark theme'}
+                  </TooltipContent>
+                </Tooltip>
+                <DropdownMenuContent align="end" sideOffset={6} className="w-52">
+                  {(
+                    [
+                      { id: 'system', label: systemThemeLabel, icon: Monitor },
+                      { id: 'light', label: 'Light theme', icon: Sun },
+                      { id: 'dark', label: 'Dark theme', icon: Moon },
+                    ] as const satisfies ReadonlyArray<{
+                      id: ThemePreference;
+                      label: string;
+                      icon: typeof Sun;
+                    }>
+                  ).map(({ id, label, icon: Icon }) => (
+                    <DropdownMenuItem
+                      key={id}
+                      onSelect={() => setPreference(id)}
+                      className="flex items-center justify-between gap-2 text-xs"
+                    >
+                      <span className="flex items-center gap-2">
+                        <Icon className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                        <span>{label}</span>
+                      </span>
+                      {preference === id && (
+                        <Check className="size-3.5 text-primary" aria-hidden="true" />
+                      )}
+                    </DropdownMenuItem>
+                  ))}
+                </DropdownMenuContent>
+              </DropdownMenu>
 
               <Tooltip>
                 <TooltipTrigger asChild>
@@ -811,55 +886,17 @@ export function App() {
               Loading conversation…
             </div>
           ) : chatDetail ? (
-            <div className="scroller flex-1 overflow-y-auto px-6 py-5">
-              <div className="mx-auto max-w-2xl space-y-4">
-                {chatDetail.messages.length === 0 ? (
-                  <div className="rounded-2xl border border-dashed border-border bg-card/50 p-6 text-center">
-                    <p className="text-sm font-medium text-foreground">
-                      Conversation ready ({chatDetail.chat.defaultHarness})
-                    </p>
-                    <p className="mt-1 text-xs text-muted-foreground">
-                      No messages yet. The streaming composer &amp; message view wire in next.
-                    </p>
-                  </div>
-                ) : (
-                  chatDetail.messages.map((message) => {
-                    const text = extractMessageText(message);
-                    const telemetry = readMessageTelemetry(message.metadata);
-
-                    return (
-                      <article
-                        key={message.id}
-                        className={cn(
-                          'chat-message-item rounded-2xl border p-4 text-sm',
-                          message.role === 'user'
-                            ? 'ml-auto max-w-[85%] border-primary/20 bg-primary/8'
-                            : 'border-border bg-card',
-                        )}
-                      >
-                        <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
-                          <span className="font-medium capitalize">{message.role}</span>
-                          <div className="flex items-center gap-2 font-mono">
-                            {telemetry.activeDurationMs ? (
-                              <span>{(telemetry.activeDurationMs / 1000).toFixed(1)}s</span>
-                            ) : null}
-                            {telemetry.totalTokens > 0 && (
-                              <span>{formatCompactTokens(telemetry.totalTokens)} tok</span>
-                            )}
-                            {telemetry.costUsd > 0 && (
-                              <span>{formatCostUsd(telemetry.costUsd)}</span>
-                            )}
-                          </div>
-                        </div>
-                        <p className="whitespace-pre-wrap leading-relaxed text-foreground">
-                          {text || `(${message.parts.length} structured parts)`}
-                        </p>
-                      </article>
-                    );
-                  })
-                )}
-              </div>
-            </div>
+            <ChatPane
+              key={chatDetail.chat.id}
+              chat={chatDetail.chat}
+              sandbox={sandbox}
+              activeTurn={chatDetail.activeTurn}
+              initialMessages={initialUiMessages}
+              apiConfigured={apiConfigured}
+              onTurnFinished={handleTurnFinished}
+              onToolActivity={handleToolActivity}
+              onHarnessSettingsChange={handleHarnessSettingsChange}
+            />
           ) : (
             <div className="flex flex-1 flex-col items-center justify-center gap-4 p-8 text-center">
               <div className="flex size-12 items-center justify-center rounded-2xl border border-primary/20 bg-primary/10 text-primary shadow-xs">
@@ -919,131 +956,39 @@ export function App() {
             showWorkspace ? 'opacity-100' : 'opacity-0',
           )}
         >
-          <aside
-            aria-label="Workspace"
-            className="flex h-full w-full flex-col bg-surface text-foreground"
-          >
-            <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-border px-3.5">
-              <div className="flex min-w-0 items-center gap-2">
-                <span className="text-xs font-semibold tracking-tight">Workspace</span>
-                <span className="inline-flex shrink-0 whitespace-nowrap items-center rounded-full border border-border/70 bg-card px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
-                  {formatSandboxStatusLabel(sandbox?.status ?? null)}
-                </span>
-              </div>
-
-              <div className="flex shrink-0 items-center gap-1">
-                {activeChatId && (
-                  <>
-                    <button
-                      type="button"
-                      disabled={filesLoading}
-                      onClick={() => void refreshWorkspaceFiles(activeChatId)}
-                      aria-label="Refresh files"
-                      className="inline-flex size-7 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50"
-                    >
-                      <RefreshCw
-                        className={cn('size-3.5', filesLoading && 'animate-spin')}
-                        aria-hidden="true"
-                      />
-                    </button>
-                    <button
-                      type="button"
-                      disabled={resettingSandbox || !sandbox}
-                      onClick={() => setResetConfirmOpen(true)}
-                      className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full border border-border bg-card px-2.5 text-[11px] font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-50"
-                    >
-                      <RotateCcw className="size-3" aria-hidden="true" />
-                      <span>{resettingSandbox ? 'Resetting…' : 'Reset'}</span>
-                    </button>
-                  </>
-                )}
-              </div>
-            </div>
-
-            <div className="scroller flex-1 overflow-y-auto p-3">
-              {!activeChatId ? (
-                <p className="px-2 py-6 text-center text-xs text-muted-foreground">
-                  Select or create a conversation to inspect workspace files.
-                </p>
-              ) : filesError ? (
-                <p className="rounded-lg bg-destructive/10 p-3 text-xs text-destructive">
-                  {sanitizeUserError(filesError)}
-                </p>
-              ) : files.length === 0 ? (
-                <p className="px-2 py-6 text-center text-xs text-muted-foreground">
-                  {sandbox?.status === 'ready'
-                    ? 'No files in workspace yet.'
-                    : 'Sandbox files appear here once the environment starts.'}
-                </p>
-              ) : (
-                <div className="space-y-3">
-                  <ul className="space-y-1">
-                    {files.map((node) => (
-                      <li key={node.path}>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (node.type === 'file') void handleSelectFile(node.path);
-                          }}
-                          disabled={node.type !== 'file'}
-                          className={cn(
-                            'flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors',
-                            selectedFilePath === node.path
-                              ? 'bg-card font-medium text-foreground shadow-xs'
-                              : 'text-muted-foreground hover:bg-accent/60 hover:text-foreground',
-                          )}
-                        >
-                          {node.type === 'directory' ? (
-                            <Folder className="size-3.5 shrink-0" aria-hidden="true" />
-                          ) : (
-                            <FileCode2 className="size-3.5 shrink-0" aria-hidden="true" />
-                          )}
-                          <span className="truncate">
-                            {formatTreeNodeName(node.name, node.path)}
-                          </span>
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
-
-                  {selectedFilePath && (
-                    <div className="rounded-xl border border-border bg-card p-3">
-                      <p className="mb-2 truncate text-[11px] font-medium text-foreground">
-                        {selectedFilePath}
-                      </p>
-                      {fileContentLoading ? (
-                        <p className="text-xs text-muted-foreground">Loading file…</p>
-                      ) : fileContentError ? (
-                        <p className="text-xs text-destructive">
-                          {sanitizeUserError(fileContentError)}
-                        </p>
-                      ) : (
-                        <pre className="scroller max-h-64 overflow-auto text-[11px] font-mono leading-relaxed text-foreground">
-                          {selectedFileContent?.content ?? ''}
-                        </pre>
-                      )}
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          </aside>
+          <WorkspacePanel
+            chatId={activeChatId}
+            sandbox={sandbox}
+            isTurnActive={
+              chatDetail?.activeTurn?.status === 'RUNNING' ||
+              chatDetail?.activeTurn?.status === 'STARTING_SANDBOX'
+            }
+            files={files}
+            filesLoading={filesLoading}
+            filesError={filesError}
+            selectedFilePath={selectedFilePath}
+            selectedFileContent={selectedFileContent}
+            fileContentLoading={fileContentLoading}
+            fileContentError={fileContentError}
+            verifyingSandbox={verifyingSandbox}
+            recreatingSandbox={resettingSandbox}
+            isResizing={activeDrag !== null}
+            resolvedTheme={resolvedTheme}
+            onRefreshFiles={() => {
+              if (activeChatId) void refreshWorkspaceFiles(activeChatId);
+            }}
+            onSelectFile={(filePath) => {
+              void handleSelectFile(filePath);
+            }}
+            onVerifySandbox={() => {
+              void handleVerifySandbox();
+            }}
+            onRecreateSandbox={() => {
+              void handleResetSandbox();
+            }}
+          />
         </div>
       </div>
-
-      <ConfirmDialog
-        open={resetConfirmOpen}
-        title="Reset workspace environment?"
-        description="This creates a fresh sandbox container for this conversation."
-        confirmLabel="Reset"
-        cancelLabel="Cancel"
-        destructive
-        onCancel={() => setResetConfirmOpen(false)}
-        onConfirm={() => {
-          setResetConfirmOpen(false);
-          void handleResetSandbox();
-        }}
-      />
     </TooltipProvider>
   );
 }

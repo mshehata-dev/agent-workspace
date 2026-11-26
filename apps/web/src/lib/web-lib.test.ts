@@ -4,6 +4,7 @@ import {
   formatCompactTokens,
   formatCostUsd,
   formatDisplayPath,
+  formatDurationMs,
   formatFileSize,
   formatSandboxStatusLabel,
   formatToolDisplay,
@@ -91,6 +92,9 @@ describe('Human-friendly formatters & sanitizers', () => {
     expect(formatCompactTokens(42000)).toBe('42k');
     expect(formatCostUsd(0.0042)).toBe('$0.0042');
     expect(formatCostUsd(0.1413)).toBe('$0.14');
+    expect(formatDurationMs(420)).toBe('<1s');
+    expect(formatDurationMs(12_400)).toBe('12s');
+    expect(formatDurationMs(72_000)).toBe('1m 12s');
     expect(formatSandboxStatusLabel('error')).toBe('Needs reset');
     expect(formatSandboxStatusLabel('warm')).toBe('Preparing');
   });

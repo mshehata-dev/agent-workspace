@@ -61,6 +61,18 @@ export function formatCostUsd(costUsd: number): string {
   return `$${costUsd.toFixed(2)}`;
 }
 
+/** Formats active execution duration concisely (e.g. `<1s`, `14s`, `1m 12s`). */
+export function formatDurationMs(ms: number): string {
+  if (ms < 1_000) return '<1s';
+  const totalSeconds = Math.round(ms / 1_000);
+  const hours = Math.floor(totalSeconds / 3_600);
+  const minutes = Math.floor((totalSeconds % 3_600) / 60);
+  const seconds = totalSeconds % 60;
+  if (hours > 0) return `${hours}h ${minutes}m`;
+  if (minutes > 0) return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`;
+  return `${seconds}s`;
+}
+
 /** Sanitizes technical HTTP/sandbox errors into calm end-user copy. */
 export function sanitizeUserError(
   raw: string | null | undefined,

@@ -1,0 +1,154 @@
+import type { ChatDetailDto } from '@agent-workspace/shared';
+import type { UIMessage } from 'ai';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { describe, expect, it, vi } from 'vitest';
+import { TooltipProvider } from '@/components/ui/tooltip';
+import { ChatPane } from './ChatPane';
+
+const sampleChat: ChatDetailDto['chat'] = {
+  id: '11111111-1111-4111-8111-111111111111',
+  title: 'Landing Page',
+  defaultHarness: 'claude-code',
+  defaultModel: 'claude-sonnet-5-5',
+  sandboxStatus: 'ready',
+  previewPort: null,
+  activeTurnId: null,
+  activeStreamId: null,
+  activeTurnStatus: null,
+  totalCostUsd: 0.0142,
+  createdAt: '2026-11-26T12:00:00.000Z',
+  updatedAt: '2026-11-26T12:01:00.000Z',
+};
+
+describe('ChatPane', () => {
+  it('renders starter suggestions and bottom-spaced conversation log on empty chat', () => {
+    const html = renderToStaticMarkup(
+      <TooltipProvider>
+        <ChatPane
+          chat={sampleChat}
+          sandbox={null}
+          activeTurn={null}
+          initialMessages={[]}
+          apiConfigured
+          onTurnFinished={vi.fn()}
+          onToolActivity={vi.fn()}
+          onHarnessSettingsChange={vi.fn()}
+        />
+      </TooltipProvider>,
+    );
+
+    expect(html).toContain('What would you like to build?');
+    expect(html).toContain('Create a sleek landing page');
+    expect(html).toContain('pb-12');
+  });
+
+  it('renders turn telemetry, non-spinning stopped tools, and WAITING_FOR_USER banner', () => {
+    const initialMessages: UIMessage[] = [
+      {
+        id: 'u-1',
+        role: 'user',
+        parts: [{ type: 'text', text: 'Build a counter' }],
+      },
+      {
+        id: 'a-1',
+        role: 'assistant',
+        parts: [
+          {
+            type: 'tool-write_file',
+            toolCallId: 'tc-write-1',
+            state: 'output-available',
+            input: { file_path: '/workspace/index.html' },
+            output: 'written',
+          } as unknown as UIMessage['parts'][number],
+          {
+            type: 'text',
+            text: 'Created `index.html`.',
+          },
+        ],
+        metadata: {
+          activeDurationMs: 12_400,
+          pausedDurationMs: 0,
+          usage: {
+            inputTokens: 1200,
+            outputTokens: 320,
+            cacheReadTokens: 800,
+            cacheWriteTokens: 0,
+            costUsd: 0.0042,
+          },
+        },
+      },
+    ];
+
+    const html = renderToStaticMarkup(
+      <TooltipProvider>
+        <ChatPane
+          chat={sampleChat}
+          sandbox={null}
+          activeTurn={{
+            id: '22222222-2222-4222-8222-222222222222',
+            chatId: sampleChat.id,
+            harness: 'claude-code',
+            model: 'claude-sonnet-5-5',
+            status: 'WAITING_FOR_USER',
+            activeStreamId: null,
+            pendingQuestion: null,
+            errorMessage: null,
+            startedAt: '2026-11-26T12:00:00.000Z',
+            pausedAt: '2026-11-26T12:00:10.000Z',
+            endedAt: null,
+            pausedDurationMs: 0,
+            activeDurationMs: null,
+            usage: null,
+          }}
+          initialMessages={initialMessages}
+          apiConfigured
+          onTurnFinished={vi.fn()}
+          onToolActivity={vi.fn()}
+          onHarnessSettingsChange={vi.fn()}
+        />
+      </TooltipProvider>,
+    );
+
+    expect(html).toContain('Worked for 12s');
+    expect(html).not.toContain('$');
+    expect(html).toContain('Write');
+    expect(html).toContain('index.html');
+    expect(html).toContain('Waiting for your answer above to continue.');
+    expect(html).not.toContain('animate-spin');
+  });
+
+  it('shows Stop response action when server activeTurn is still RUNNING', () => {
+    const html = renderToStaticMarkup(
+      <TooltipProvider>
+        <ChatPane
+          chat={sampleChat}
+          sandbox={null}
+          activeTurn={{
+            id: '33333333-3333-4333-8333-333333333333',
+            chatId: sampleChat.id,
+            harness: 'claude-code',
+            model: 'claude-sonnet-5-5',
+            status: 'RUNNING',
+            activeStreamId: null,
+            pendingQuestion: null,
+            errorMessage: null,
+            startedAt: '2026-11-26T12:00:00.000Z',
+            pausedAt: null,
+            endedAt: null,
+            pausedDurationMs: 0,
+            activeDurationMs: null,
+            usage: null,
+          }}
+          initialMessages={[]}
+          apiConfigured
+          onTurnFinished={vi.fn()}
+          onToolActivity={vi.fn()}
+          onHarnessSettingsChange={vi.fn()}
+        />
+      </TooltipProvider>,
+    );
+
+    expect(html).toContain('aria-label="Stop response"');
+    expect(html).toContain('Preparing your workspace…');
+  });
+});

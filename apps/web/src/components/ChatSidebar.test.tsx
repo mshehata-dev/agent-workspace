@@ -40,7 +40,7 @@ describe('ChatSidebar', () => {
     expect(html).toContain('No conversations yet.');
   });
 
-  it('renders chat status badges, cost chip, and non-hover accessible action button', () => {
+  it('renders chat status badges and non-hover accessible action button without price chips', () => {
     const html = renderToStaticMarkup(
       <TooltipProvider>
         <ChatSidebar
@@ -66,7 +66,7 @@ describe('ChatSidebar', () => {
     );
 
     expect(html).toContain('Build Landing Page');
-    expect(html).toContain('$0.01');
+    expect(html).not.toContain('$');
     expect(html).toContain('aria-current="page"');
     expect(html).toContain('Needs reset');
     expect(html).toContain('Needs reply');
