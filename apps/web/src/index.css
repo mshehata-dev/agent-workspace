@@ -359,10 +359,16 @@ dialog[data-ui-dialog]:modal:where(:not([data-closing])) {
 }
 
 .pane-resizer:hover::before,
+.pane-resizer:focus-visible::before,
 .pane-resizer[data-dragging="true"]::before {
   width: 3px;
   inset-inline-start: 1px;
   background-color: var(--primary);
+}
+
+.pane-resizer:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -1px;
 }
 
 /* Off-screen rendering deferral for chat message history */
