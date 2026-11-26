@@ -137,6 +137,13 @@ export interface MessageDto {
   createdAt: string;
 }
 
+export type PreviewMode = 'live' | 'static' | 'none';
+
+export interface PreviewStatusDto {
+  mode: PreviewMode;
+  entryFile: string | null;
+}
+
 export interface ChatDetailDto {
   chat: ChatSummaryDto;
   sandbox: SandboxDto | null;

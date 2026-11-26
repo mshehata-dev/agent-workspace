@@ -55,6 +55,10 @@ import { sanitizeUserError } from '@/lib/humanize';
 import { createAppQueryClient, queryKeys } from '@/lib/query-client';
 import { useTheme, type ThemePreference } from '@/lib/theme';
 import { cn } from '@/lib/utils';
+import {
+  hasWebProjectFiles,
+  resolveWorkspacePreviewMode,
+} from '@/lib/workspace-preview';
 
 const ACTIVE_CHAT_STORAGE_KEY = 'agent-workspace:active-chat-id';
 const SIDEBAR_WIDTH_STORAGE_KEY = 'agent-workspace:sidebar-width';
@@ -362,6 +366,20 @@ function AppWorkspace() {
   const chatsQuery = useQuery({
     queryKey: queryKeys.chats,
     queryFn: () => apiClient.listChats(),
+    refetchInterval: (query) => {
+      const list = query.state.data;
+      if (!list) return false;
+      const hasActiveChat = list.some(
+        (c) =>
+          c.activeTurnStatus === 'STARTING_SANDBOX' ||
+          c.activeTurnStatus === 'RUNNING' ||
+          c.activeTurnStatus === 'WAITING_FOR_USER' ||
+          c.sandboxStatus === 'creating' ||
+          c.sandboxStatus === 'warm' ||
+          c.sandboxStatus === 'stopping',
+      );
+      return hasActiveChat ? 2_500 : false;
+    },
   });
 
   const harnessesInfo = harnessesQuery.data ?? null;
@@ -394,6 +412,31 @@ function AppWorkspace() {
 
   const chatDetail = chatDetailQuery.data ?? null;
 
+  // Keep sidebar summary aligned with freshly loaded chatDetail (e.g. turn finished while unfocused).
+  useEffect(() => {
+    const detailChat = chatDetailQuery.data?.chat;
+    if (!detailChat) return;
+    queryClient.setQueryData<ChatSummaryDto[]>(queryKeys.chats, (prev) => {
+      if (!prev) return prev;
+      let changed = false;
+      const next = prev.map((c) => {
+        if (
+          c.id === detailChat.id &&
+          (c.activeTurnStatus !== detailChat.activeTurnStatus ||
+            c.activeTurnId !== detailChat.activeTurnId ||
+            c.sandboxStatus !== detailChat.sandboxStatus ||
+            c.title !== detailChat.title ||
+            c.totalCostUsd !== detailChat.totalCostUsd)
+        ) {
+          changed = true;
+          return detailChat;
+        }
+        return c;
+      });
+      return changed ? next : prev;
+    });
+  }, [chatDetailQuery.data?.chat, queryClient]);
+
   const sandboxQuery = useQuery({
     queryKey: queryKeys.sandbox(validActiveChatId ?? '__none__'),
     queryFn: () => apiClient.getSandboxStatus(validActiveChatId!),
@@ -424,6 +467,57 @@ function AppWorkspace() {
     validActiveChatId !== null && sandbox?.status === 'ready'
       ? (filesQuery.data ?? EMPTY_FILES)
       : EMPTY_FILES;
+
+  const isActiveTurn =
+    chatDetail?.activeTurn?.status === 'RUNNING' ||
+    chatDetail?.activeTurn?.status === 'STARTING_SANDBOX';
+
+  const previewStatusQuery = useQuery({
+    queryKey: queryKeys.previewStatus(validActiveChatId ?? '__none__'),
+    queryFn: () => apiClient.getPreviewStatus(validActiveChatId!),
+    enabled:
+      validActiveChatId !== null &&
+      sandbox?.status === 'ready' &&
+      files.length > 0,
+    retry: 1,
+    refetchInterval: (query) => {
+      if (!validActiveChatId || sandbox?.status !== 'ready' || files.length === 0) {
+        return false;
+      }
+      const mode = query.state.data?.mode;
+      if (isActiveTurn) return 2_500;
+      return mode === 'none' && hasWebProjectFiles(files) ? 3_000 : false;
+    },
+  });
+
+  const previewStatus =
+    validActiveChatId !== null &&
+    sandbox?.status === 'ready' &&
+    files.length > 0
+      ? (previewStatusQuery.data ?? null)
+      : null;
+
+  const resolvedPreviewMode = resolveWorkspacePreviewMode({
+    sandboxReady: sandbox?.status === 'ready',
+    isTurnActive: isActiveTurn,
+    files,
+    previewStatus,
+  });
+
+  const previewDocPath =
+    resolvedPreviewMode.kind === 'document'
+      ? resolvedPreviewMode.file.path
+      : null;
+
+  const previewDocQuery = useQuery({
+    queryKey: queryKeys.workspaceFile(
+      validActiveChatId ?? '__none__',
+      previewDocPath ?? '__none__',
+    ),
+    queryFn: () =>
+      apiClient.readWorkspaceFile(validActiveChatId!, previewDocPath!),
+    enabled: validActiveChatId !== null && previewDocPath !== null,
+  });
 
   const fileContentQuery = useQuery({
     queryKey: queryKeys.workspaceFile(
@@ -617,6 +711,9 @@ function AppWorkspace() {
         void queryClient.invalidateQueries({
           queryKey: queryKeys.workspaceFiles(chatId),
         });
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.previewStatus(chatId),
+        });
       }
     },
     onError: (err) => {
@@ -636,6 +733,9 @@ function AppWorkspace() {
       void queryClient.invalidateQueries({
         queryKey: queryKeys.workspaceFiles(chatId),
       });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.previewStatus(chatId),
+      });
     },
     onError: (err) => {
       setActionError(
@@ -646,14 +746,20 @@ function AppWorkspace() {
 
   const handleSelectChat = useCallback(
     (chatId: string) => {
-      if (chatId === activeChatId && chatDetail?.chat.id === chatId) return;
+      const switched = chatId !== activeChatId || chatDetail?.chat.id !== chatId;
       setActionError(null);
       setDismissedQueryError(false);
       setActiveChatId(chatId);
       persistActiveChatId(chatId);
-      setSelectedFilePath(null);
+      if (switched) {
+        setSelectedFilePath(null);
+      }
+      void queryClient.invalidateQueries({ queryKey: queryKeys.chats });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.chatDetail(chatId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.sandbox(chatId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.previewStatus(chatId) });
     },
-    [activeChatId, chatDetail?.chat.id],
+    [activeChatId, chatDetail?.chat.id, queryClient],
   );
 
   const handleCreateChat = useCallback(async () => {
@@ -699,6 +805,9 @@ function AppWorkspace() {
       queryClient.invalidateQueries({
         queryKey: queryKeys.workspaceFiles(validActiveChatId),
       }),
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.previewStatus(validActiveChatId),
+      }),
     ]);
   }, [queryClient, validActiveChatId]);
 
@@ -711,6 +820,9 @@ function AppWorkspace() {
     filesRefreshTimerRef.current = window.setTimeout(() => {
       void queryClient.invalidateQueries({
         queryKey: queryKeys.workspaceFiles(targetChatId),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.previewStatus(targetChatId),
       });
     }, 800);
   }, [queryClient, validActiveChatId]);
@@ -1093,10 +1205,7 @@ function AppWorkspace() {
           <WorkspacePanel
             chatId={validActiveChatId}
             sandbox={sandbox}
-            isTurnActive={
-              chatDetail?.activeTurn?.status === 'RUNNING' ||
-              chatDetail?.activeTurn?.status === 'STARTING_SANDBOX'
-            }
+            isTurnActive={isActiveTurn}
             files={files}
             filesLoading={sandbox?.status === 'ready' && filesQuery.isLoading}
             filesError={
@@ -1120,6 +1229,20 @@ function AppWorkspace() {
                   : 'Failed to open file'
                 : null
             }
+            previewStatus={previewStatus}
+            previewDocContent={
+              previewDocPath ? (previewDocQuery.data ?? null) : null
+            }
+            previewDocLoading={
+              previewDocPath !== null && previewDocQuery.isLoading
+            }
+            previewDocError={
+              previewDocPath !== null && previewDocQuery.error
+                ? previewDocQuery.error instanceof Error
+                  ? previewDocQuery.error.message
+                  : 'Failed to preview file'
+                : null
+            }
             verifyingSandbox={verifySandboxMutation.isPending}
             recreatingSandbox={resetSandboxMutation.isPending}
             isResizing={activeDrag !== null}
@@ -1128,6 +1251,13 @@ function AppWorkspace() {
               if (validActiveChatId) {
                 void queryClient.invalidateQueries({
                   queryKey: queryKeys.workspaceFiles(validActiveChatId),
+                });
+              }
+            }}
+            onReloadPreview={() => {
+              if (validActiveChatId) {
+                void queryClient.invalidateQueries({
+                  queryKey: queryKeys.previewStatus(validActiveChatId),
                 });
               }
             }}

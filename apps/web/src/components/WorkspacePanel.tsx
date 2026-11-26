@@ -8,6 +8,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import type {
+  PreviewStatusDto,
   SandboxDto,
   SandboxStatus,
   WorkspaceFileContentDto,
@@ -46,6 +47,7 @@ import {
   CodeBlockHeader,
   CodeBlockTitle,
 } from '@/components/ai-elements/code-block';
+import { MessageResponse } from '@/components/ai-elements/message';
 import {
   Tooltip,
   TooltipContent,
@@ -60,6 +62,7 @@ import {
 } from '@/lib/humanize';
 import type { ResolvedTheme } from '@/lib/theme';
 import { cn } from '@/lib/utils';
+import { resolveWorkspacePreviewMode } from '@/lib/workspace-preview';
 import { ConfirmDialog } from './ConfirmDialog';
 
 type WorkspaceTab = 'preview' | 'files';
@@ -96,11 +99,16 @@ interface WorkspacePanelProps {
   selectedFileContent: WorkspaceFileContentDto | null;
   fileContentLoading: boolean;
   fileContentError: string | null;
+  previewStatus?: PreviewStatusDto | null;
+  previewDocContent?: WorkspaceFileContentDto | null;
+  previewDocLoading?: boolean;
+  previewDocError?: string | null;
   verifyingSandbox: boolean;
   recreatingSandbox: boolean;
   isResizing?: boolean;
   resolvedTheme?: ResolvedTheme;
   onRefreshFiles: () => void;
+  onReloadPreview?: () => void;
   onSelectFile: (filePath: string) => void;
   onVerifySandbox: () => void;
   onRecreateSandbox: () => void;
@@ -373,11 +381,16 @@ export function WorkspacePanel({
   selectedFileContent,
   fileContentLoading,
   fileContentError,
+  previewStatus = null,
+  previewDocContent = null,
+  previewDocLoading = false,
+  previewDocError = null,
   verifyingSandbox,
   recreatingSandbox,
   isResizing = false,
   resolvedTheme = 'light',
   onRefreshFiles,
+  onReloadPreview,
   onSelectFile,
   onVerifySandbox,
   onRecreateSandbox,
@@ -520,8 +533,24 @@ export function WorkspacePanel({
 
   const totalFilesCount = useMemo(() => countAllFiles(files), [files]);
   const hasWorkspaceFiles = totalFilesCount > 0;
-  const canShowLivePreview = sandbox?.status === 'ready' && hasWorkspaceFiles;
+  const previewMode = useMemo(
+    () =>
+      resolveWorkspacePreviewMode({
+        sandboxReady: sandbox?.status === 'ready',
+        isTurnActive,
+        files,
+        previewStatus,
+      }),
+    [files, isTurnActive, previewStatus, sandbox?.status],
+  );
+  const canShowLivePreview =
+    previewMode.kind === 'live' || previewMode.kind === 'static';
   const allDirPaths = useMemo(() => collectDirectoryPaths(files), [files]);
+
+  const triggerReloadPreview = () => {
+    setPreviewTick((t) => t + 1);
+    onReloadPreview?.();
+  };
 
   const handleIframeLoad = () => {
     try {
@@ -769,82 +798,110 @@ export function WorkspacePanel({
         )}
       >
         <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border bg-background/60 px-3">
-          <div className="flex items-center gap-2">
+          <div className="flex min-w-0 items-center gap-2">
             <div className="inline-flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-full border border-border/70 bg-card px-2.5 py-1 text-[11px] font-medium text-muted-foreground">
               <span
                 className={cn(
                   'size-1.5 shrink-0 rounded-full',
-                  canShowLivePreview ? 'bg-emerald-500' : 'bg-muted-foreground/45',
+                  previewMode.kind === 'live' || previewMode.kind === 'static'
+                    ? 'bg-emerald-500'
+                    : previewMode.kind === 'document'
+                      ? 'bg-sky-500'
+                      : previewMode.kind === 'waiting'
+                        ? 'bg-amber-500 animate-pulse'
+                        : 'bg-muted-foreground/45',
                 )}
                 aria-hidden="true"
               />
               <span className="text-foreground/85">
-                {canShowLivePreview ? 'Live App' : 'App Preview'}
+                {previewMode.kind === 'live'
+                  ? 'Live App'
+                  : previewMode.kind === 'static'
+                    ? 'Static Preview'
+                    : previewMode.kind === 'document'
+                      ? 'File Preview'
+                      : previewMode.kind === 'waiting'
+                        ? 'Starting App…'
+                        : previewMode.kind === 'files-only'
+                          ? 'No Live App'
+                          : 'App Preview'}
               </span>
             </div>
+            {previewMode.kind === 'document' && (
+              <span className="truncate font-mono text-[11px] text-muted-foreground">
+                {formatDisplayPath(previewMode.file.path)}
+              </span>
+            )}
           </div>
 
-          {chatId && canShowLivePreview && (
-            <div className="flex shrink-0 items-center gap-1.5">
-              <div
-                role="group"
-                aria-label="Preview screen size"
-                className="inline-flex items-center rounded-full border border-border/70 bg-muted/60 p-0.5"
-              >
-                {(
-                  [
-                    { id: 'desktop', label: 'Desktop view', icon: Monitor },
-                    { id: 'tablet', label: 'Tablet view', icon: Tablet },
-                    { id: 'mobile', label: 'Mobile view', icon: Smartphone },
-                  ] as const
-                ).map(({ id, label, icon: Icon }) => (
-                  <button
-                    key={id}
-                    type="button"
-                    aria-label={label}
-                    aria-pressed={viewport === id}
-                    title={label}
-                    onClick={() => setViewport(id)}
-                    className={cn(
-                      'inline-flex size-6 items-center justify-center rounded-full transition-all',
-                      viewport === id
-                        ? 'bg-card text-foreground shadow-xs'
-                        : 'text-muted-foreground hover:text-foreground',
-                    )}
+          {chatId &&
+            (canShowLivePreview ||
+              previewMode.kind === 'waiting' ||
+              previewMode.kind === 'files-only') && (
+              <div className="flex shrink-0 items-center gap-1.5">
+                {canShowLivePreview && (
+                  <div
+                    role="group"
+                    aria-label="Preview screen size"
+                    className="inline-flex items-center rounded-full border border-border/70 bg-muted/60 p-0.5"
                   >
-                    <Icon className="size-3.5" aria-hidden="true" />
-                  </button>
-                ))}
+                    {(
+                      [
+                        { id: 'desktop', label: 'Desktop view', icon: Monitor },
+                        { id: 'tablet', label: 'Tablet view', icon: Tablet },
+                        { id: 'mobile', label: 'Mobile view', icon: Smartphone },
+                      ] as const
+                    ).map(({ id, label, icon: Icon }) => (
+                      <button
+                        key={id}
+                        type="button"
+                        aria-label={label}
+                        aria-pressed={viewport === id}
+                        title={label}
+                        onClick={() => setViewport(id)}
+                        className={cn(
+                          'inline-flex size-6 items-center justify-center rounded-full transition-all',
+                          viewport === id
+                            ? 'bg-card text-foreground shadow-xs'
+                            : 'text-muted-foreground hover:text-foreground',
+                        )}
+                      >
+                        <Icon className="size-3.5" aria-hidden="true" />
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={triggerReloadPreview}
+                  title="Reload preview"
+                  className="inline-flex h-7 items-center gap-1 rounded-full border border-border/80 bg-card px-2.5 text-[11px] font-medium text-foreground/85 transition-colors hover:bg-accent hover:text-foreground"
+                >
+                  <RefreshCw className="size-3" aria-hidden="true" />
+                  <span>Reload</span>
+                </button>
+
+                {canShowLivePreview && (
+                  <a
+                    href={openTabUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    title="Open preview in new browser tab"
+                    className="inline-flex size-7 items-center justify-center rounded-full border border-border/80 bg-card text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                  >
+                    <ExternalLink className="size-3.5" aria-hidden="true" />
+                    <span className="sr-only">Open preview in new browser tab</span>
+                  </a>
+                )}
               </div>
-
-              <button
-                type="button"
-                onClick={() => setPreviewTick((t) => t + 1)}
-                title="Reload preview"
-                className="inline-flex h-7 items-center gap-1 rounded-full border border-border/80 bg-card px-2.5 text-[11px] font-medium text-foreground/85 transition-colors hover:bg-accent hover:text-foreground"
-              >
-                <RefreshCw className="size-3" aria-hidden="true" />
-                <span>Reload</span>
-              </button>
-
-              <a
-                href={openTabUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                title="Open preview in new browser tab"
-                className="inline-flex size-7 items-center justify-center rounded-full border border-border/80 bg-card text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-              >
-                <ExternalLink className="size-3.5" aria-hidden="true" />
-                <span className="sr-only">Open preview in new browser tab</span>
-              </a>
-            </div>
-          )}
+            )}
         </div>
 
         <div
           className={cn(
             'relative flex min-h-0 flex-1 items-center justify-center overflow-auto bg-surface',
-            viewport !== 'desktop' && 'p-4',
+            canShowLivePreview && viewport !== 'desktop' && 'p-4',
           )}
         >
           {!chatId ? (
@@ -875,6 +932,112 @@ export function WorkspacePanel({
                 )}
               />
             </div>
+          ) : previewMode.kind === 'document' ? (
+            <div className="scroller flex size-full flex-col overflow-auto p-4 sm:p-6">
+              <div className="mx-auto flex w-full max-w-2xl flex-col gap-3">
+                <div className="flex items-center justify-between gap-2 rounded-2xl border border-border bg-card px-4 py-2.5 shadow-xs">
+                  <div className="flex min-w-0 items-center gap-2">
+                    {getFileIcon(previewMode.file.name)}
+                    <span className="truncate font-mono text-xs font-medium text-foreground">
+                      {formatDisplayPath(previewMode.file.path)}
+                    </span>
+                    {previewDocContent && (
+                      <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
+                        {formatFileSize(previewDocContent.size)}
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSelectFile(previewMode.file.path);
+                      setActiveTab('files');
+                    }}
+                    className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full border border-border/80 bg-background px-2.5 text-[11px] font-medium text-foreground/85 transition-colors hover:bg-accent hover:text-foreground"
+                  >
+                    <FolderTree className="size-3" aria-hidden="true" />
+                    <span>Open in Files</span>
+                  </button>
+                </div>
+
+                {previewDocLoading && !previewDocContent ? (
+                  <div className="flex items-center justify-center rounded-2xl border border-border bg-card p-8 text-xs text-muted-foreground shadow-xs">
+                    Loading file preview…
+                  </div>
+                ) : previewDocError ? (
+                  <div className="rounded-xl border border-destructive/25 bg-destructive/10 p-3.5 text-xs text-destructive">
+                    {sanitizeUserError(previewDocError)}
+                  </div>
+                ) : previewDocContent ? (
+                  previewMode.file.kind === 'svg' ? (
+                    <div className="flex items-center justify-center rounded-2xl border border-border bg-card p-6 shadow-xs">
+                      <img
+                        src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(previewDocContent.content)}`}
+                        alt={previewMode.file.name}
+                        className="max-h-[70vh] max-w-full rounded-lg bg-background p-2"
+                      />
+                    </div>
+                  ) : previewMode.file.kind === 'markdown' ? (
+                    <div className="rounded-2xl border border-border bg-card p-5 text-sm leading-relaxed text-foreground shadow-xs">
+                      <MessageResponse>{previewDocContent.content}</MessageResponse>
+                    </div>
+                  ) : previewMode.file.kind === 'json' ? (
+                    <CodeBlock
+                      code={previewDocContent.content}
+                      language={inferLanguage(previewDocContent.path)}
+                      showLineNumbers
+                    >
+                      <CodeBlockHeader className="gap-2">
+                        <CodeBlockTitle className="min-w-0">
+                          {getFileIcon(previewDocContent.path)}
+                          <CodeBlockFilename className="truncate">
+                            {formatDisplayPath(previewDocContent.path)}
+                          </CodeBlockFilename>
+                        </CodeBlockTitle>
+                        <CodeBlockActions className="shrink-0">
+                          <CodeBlockCopyButton />
+                        </CodeBlockActions>
+                      </CodeBlockHeader>
+                    </CodeBlock>
+                  ) : (
+                    <article className="rounded-2xl border border-border bg-card p-5 text-sm leading-7 whitespace-pre-wrap text-foreground shadow-xs">
+                      {previewDocContent.content}
+                    </article>
+                  )
+                ) : null}
+              </div>
+            </div>
+          ) : previewMode.kind === 'files-only' ? (
+            <div className="mx-6 max-w-sm rounded-2xl border border-border bg-card p-6 text-center shadow-xs">
+              <span className="mb-3 inline-flex items-center gap-1.5 rounded-full bg-secondary px-2.5 py-0.5 text-[11px] font-medium text-secondary-foreground">
+                <FolderTree className="size-3" aria-hidden="true" />
+                <span>Files ready</span>
+              </span>
+              <p className="text-sm font-semibold text-foreground">
+                No live app running
+              </p>
+              <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
+                This workspace contains project files without an active web preview.
+              </p>
+              <div className="mt-4 flex items-center justify-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('files')}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-full bg-primary px-4 text-xs font-medium text-primary-foreground shadow-xs transition-all hover:opacity-92"
+                >
+                  <FolderTree className="size-3.5" aria-hidden="true" />
+                  <span>Open in Files</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={triggerReloadPreview}
+                  className="inline-flex h-8 items-center gap-1 rounded-full border border-border bg-background px-3 text-xs font-medium text-foreground/85 transition-colors hover:bg-accent"
+                >
+                  <RefreshCw className="size-3" aria-hidden="true" />
+                  <span>Check again</span>
+                </button>
+              </div>
+            </div>
           ) : (
             <div className="mx-6 max-w-sm rounded-2xl border border-border bg-card p-6 text-center shadow-xs">
               <span className="mb-3 inline-flex items-center gap-1.5 rounded-full bg-primary/10 px-2.5 py-0.5 text-[11px] font-medium text-primary">
@@ -890,7 +1053,7 @@ export function WorkspacePanel({
                 <span>
                   {sandbox?.status === 'creating' || sandbox?.status === 'warm'
                     ? 'Starting workspace…'
-                    : isTurnActive
+                    : isTurnActive || previewMode.kind === 'waiting'
                       ? 'Building your app…'
                       : 'Waiting for your app'}
                 </span>
@@ -901,7 +1064,9 @@ export function WorkspacePanel({
               <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
                 {isTurnActive && !hasWorkspaceFiles
                   ? 'Once project files are created, the live preview will load automatically in this window.'
-                  : 'Ask the assistant to build or run an app, and it will render automatically in this window.'}
+                  : previewMode.kind === 'waiting'
+                    ? 'Preparing your web app preview automatically once it is ready.'
+                    : 'Ask the assistant to build or run an app, and it will render automatically in this window.'}
               </p>
             </div>
           )}

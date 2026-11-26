@@ -58,13 +58,12 @@ export class PreviewProxyService implements OnModuleDestroy {
 
       if (isUpstreamUnavailable && meta && !expressRes.headersSent) {
         proxyRes.resume();
-        this.respondNotReady(
+        void this.handleUpstreamUnavailable(
           req as Request,
           expressRes,
+          meta.chatId,
           meta.targetUrl,
           meta.resolvedTheme,
-          'Preparing your app preview...',
-          'Your workspace is ready, and your app is starting up.',
         );
         return;
       }
@@ -205,13 +204,12 @@ export class PreviewProxyService implements OnModuleDestroy {
         this.logger.debug(
           `Preview proxy upstream wait for chat ${chatId} (${targetUrl}): ${err.message}`,
         );
-        this.respondNotReady(
+        void this.handleUpstreamUnavailable(
           req,
           res,
+          chatId,
           targetUrl,
           resolvedTheme,
-          'Preparing your app preview...',
-          'Your workspace is ready, and your app is starting up.',
         );
       },
     );
@@ -268,6 +266,42 @@ export class PreviewProxyService implements OnModuleDestroy {
     );
 
     return true;
+  }
+
+  private async handleUpstreamUnavailable(
+    req: Request,
+    res: Response,
+    chatId: string,
+    targetUrl: string,
+    theme: PreviewTheme | null,
+  ): Promise<void> {
+    try {
+      const staticAsset = await this.sandboxManager.resolveStaticPreviewAsset(
+        chatId,
+        targetUrl,
+      );
+      if (res.headersSent || res.writableEnded) return;
+      if (staticAsset) {
+        res.status(200);
+        res.setHeader('Content-Type', staticAsset.contentType);
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('X-Aw-Preview-Mode', 'static');
+        res.send(Buffer.from(staticAsset.bytes));
+        return;
+      }
+    } catch {
+      // Fall through to waiting state when static preview is unavailable
+    }
+
+    if (res.headersSent || res.writableEnded) return;
+    this.respondNotReady(
+      req,
+      res,
+      targetUrl,
+      theme,
+      'Preparing your app preview...',
+      'Your workspace is ready, and your app is starting up.',
+    );
   }
 
   private respondNotReady(

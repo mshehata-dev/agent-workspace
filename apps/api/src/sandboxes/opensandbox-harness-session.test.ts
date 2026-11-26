@@ -1,6 +1,7 @@
 import type { Sandbox } from '@alibaba-group/opensandbox';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  normalizeDirectHostEndpoint,
   OpenSandboxHarnessSession,
   resolveSandboxPath,
 } from './opensandbox-harness-session.js';
@@ -164,5 +165,36 @@ describe('OpenSandboxHarnessSession adapter', () => {
     await proc.kill();
     expect(commands.interrupt).toHaveBeenCalledWith('exec-99');
     expect(await proc.wait()).toEqual({ exitCode: 137 });
+  });
+
+  it('normalizes host.docker.internal direct endpoints to 127.0.0.1 for loopback OpenSandbox domains', async () => {
+    expect(
+      normalizeDirectHostEndpoint('host.docker.internal:41759', 'localhost:8090'),
+    ).toBe('127.0.0.1:41759');
+    expect(
+      normalizeDirectHostEndpoint('host.docker.internal:41759', 'opensandbox:8090'),
+    ).toBe('host.docker.internal:41759');
+
+    const { sandbox } = createMockSandbox();
+    const getSandboxEndpoint = vi.fn().mockResolvedValue({
+      endpoint: 'host.docker.internal:41759',
+      headers: {},
+    });
+    (sandbox as unknown as { sandboxes: unknown }).sandboxes = { getSandboxEndpoint };
+
+    const session = new OpenSandboxHarnessSession({
+      sandbox,
+      defaultWorkingDirectory: '/workspace',
+      ports: [4000, 8080],
+      opensandboxDomain: 'localhost:8090',
+    });
+
+    await expect(
+      session.getDirectPortEndpoint({ port: 8080, protocol: 'http' }),
+    ).resolves.toEqual({
+      url: 'http://127.0.0.1:41759',
+      headers: {},
+    });
+    expect(getSandboxEndpoint).toHaveBeenCalledWith('sbx-test-1', 8080, false);
   });
 });

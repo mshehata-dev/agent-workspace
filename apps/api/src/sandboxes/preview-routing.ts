@@ -1,3 +1,6 @@
+import { posix } from 'node:path';
+import type { WorkspaceFileNode } from '@agent-workspace/shared';
+
 const PREVIEW_PATH_REGEX = /^\/api\/chats\/([0-9a-f-]{36})\/preview(\/.*)?$/i;
 const REFERER_PREVIEW_REGEX = /\/api\/chats\/([0-9a-f-]{36})\/preview/i;
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -201,4 +204,68 @@ export function renderWaitingHtml(params: {
     </main>
   </body>
 </html>`;
+}
+
+const STATIC_MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.htm': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.txt': 'text/plain; charset=utf-8',
+  '.md': 'text/markdown; charset=utf-8',
+  '.csv': 'text/csv; charset=utf-8',
+  '.xml': 'application/xml; charset=utf-8',
+};
+
+const BUNDLER_CONFIG_FILES = new Set([
+  'vite.config.js',
+  'vite.config.ts',
+  'vite.config.mjs',
+  'vite.config.cjs',
+  'next.config.js',
+  'next.config.mjs',
+  'next.config.ts',
+  'nuxt.config.ts',
+  'nuxt.config.js',
+  'astro.config.mjs',
+  'astro.config.ts',
+  'svelte.config.js',
+  'webpack.config.js',
+]);
+
+export function getStaticMimeType(filePath: string): string {
+  const ext = posix.extname(filePath).toLowerCase();
+  return STATIC_MIME_TYPES[ext] ?? 'application/octet-stream';
+}
+
+export function hasUnbundledModuleScript(html: string): boolean {
+  return /<script\b[^>]*\bsrc\s*=\s*["'][^"']+\.(?:tsx?|jsx)(?:["'?#])/i.test(html);
+}
+
+/**
+ * Picks a root static HTML entry file when a workspace contains standalone
+ * web files rather than a dev-server-backed bundler project.
+ */
+export function findStaticHtmlEntry(files: WorkspaceFileNode[]): string | null {
+  const rootFiles = files.filter((node) => node.type === 'file').map((node) => node.name);
+  if (rootFiles.some((name) => BUNDLER_CONFIG_FILES.has(name.toLowerCase()))) {
+    return null;
+  }
+
+  const exactIndex = rootFiles.find((name) => name.toLowerCase() === 'index.html');
+  if (exactIndex) return exactIndex;
+
+  const firstHtml = rootFiles.find((name) => /\.(?:html|htm)$/i.test(name));
+  return firstHtml ?? null;
 }

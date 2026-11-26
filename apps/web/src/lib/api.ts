@@ -3,6 +3,7 @@ import type {
   ChatSummaryDto,
   CreateChatInput,
   HARNESS_CATALOG,
+  PreviewStatusDto,
   SandboxDto,
   UpdateChatInput,
   WorkspaceFileContentDto,
@@ -138,6 +139,10 @@ export const apiClient = {
       `/api/chats/${encodeURIComponent(chatId)}/files`,
     );
     return data.files;
+  },
+
+  getPreviewStatus(chatId: string): Promise<PreviewStatusDto> {
+    return requestJson(`/api/chats/${encodeURIComponent(chatId)}/preview-status`);
   },
 
   readWorkspaceFile(chatId: string, filePath: string): Promise<WorkspaceFileContentDto> {

@@ -12,6 +12,7 @@ import {
   Res,
 } from '@nestjs/common';
 import type {
+  PreviewStatusDto,
   SandboxDto,
   WorkspaceFileContentDto,
   WorkspaceFileNode,
@@ -66,6 +67,14 @@ export class SandboxesController {
       throw new BadRequestException('Query parameter "path" is required');
     }
     return this.sandboxManager.readFile(chatId, path);
+  }
+
+  @Get(':chatId/preview-status')
+  async getPreviewStatus(
+    @Param('chatId', ParseUUIDPipe) chatId: string,
+  ): Promise<PreviewStatusDto> {
+    await this.chatsService.findChatOrThrow(chatId);
+    return this.sandboxManager.getPreviewStatus(chatId);
   }
 
   @All(':chatId/preview')

@@ -11,6 +11,7 @@ export const queryKeys = {
   chats: ['chats'] as const,
   chatDetail: (chatId: string) => ['chats', chatId] as const,
   sandbox: (chatId: string) => ['chats', chatId, 'sandbox'] as const,
+  previewStatus: (chatId: string) => ['chats', chatId, 'preview-status'] as const,
   workspaceFiles: (chatId: string) => ['chats', chatId, 'files'] as const,
   workspaceFile: (chatId: string, filePath: string) =>
     ['chats', chatId, 'files', filePath] as const,

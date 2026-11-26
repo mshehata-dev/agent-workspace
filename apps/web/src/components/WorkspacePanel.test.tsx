@@ -139,4 +139,73 @@ describe('WorkspacePanel', () => {
     const htmlWithoutClassAttrs = html.replace(/\sclass="[^"]*"/g, '');
     expect(htmlWithoutClassAttrs).not.toMatch(/\b(sandbox|container|dev server|port\s*8080)\b/i);
   });
+
+  it('renders readable File Preview without an infinite spinner when workspace holds only story.txt', () => {
+    const html = renderToStaticMarkup(
+      <TooltipProvider>
+        <WorkspacePanel
+          chatId={readySandbox.chatId}
+          sandbox={readySandbox}
+          isTurnActive={false}
+          files={[{ name: 'story.txt', path: 'story.txt', type: 'file', size: 42 }]}
+          filesLoading={false}
+          filesError={null}
+          selectedFilePath={null}
+          selectedFileContent={null}
+          fileContentLoading={false}
+          fileContentError={null}
+          previewStatus={{ mode: 'none', entryFile: null }}
+          previewDocContent={{
+            path: 'story.txt',
+            content: 'Captain Mira reached Kepler-442.',
+            size: 32,
+            isBinary: false,
+          }}
+          verifyingSandbox={false}
+          recreatingSandbox={false}
+          onRefreshFiles={vi.fn()}
+          onSelectFile={vi.fn()}
+          onVerifySandbox={vi.fn()}
+          onRecreateSandbox={vi.fn()}
+        />
+      </TooltipProvider>,
+    );
+
+    expect(html).not.toContain('<iframe');
+    expect(html).not.toContain('Live App');
+    expect(html).toContain('File Preview');
+    expect(html).toContain('story.txt');
+    expect(html).toContain('Captain Mira reached Kepler-442.');
+    expect(html).toContain('Open in Files');
+  });
+
+  it('labels static HTML fallback cleanly as Static Preview', () => {
+    const html = renderToStaticMarkup(
+      <TooltipProvider>
+        <WorkspacePanel
+          chatId={readySandbox.chatId}
+          sandbox={readySandbox}
+          isTurnActive={false}
+          files={[{ name: 'hello.html', path: 'hello.html', type: 'file', size: 32 }]}
+          filesLoading={false}
+          filesError={null}
+          selectedFilePath={null}
+          selectedFileContent={null}
+          fileContentLoading={false}
+          fileContentError={null}
+          previewStatus={{ mode: 'static', entryFile: 'hello.html' }}
+          verifyingSandbox={false}
+          recreatingSandbox={false}
+          onRefreshFiles={vi.fn()}
+          onSelectFile={vi.fn()}
+          onVerifySandbox={vi.fn()}
+          onRecreateSandbox={vi.fn()}
+        />
+      </TooltipProvider>,
+    );
+
+    expect(html).toContain('<iframe');
+    expect(html).toContain('Static Preview');
+    expect(html).toContain('App preview');
+  });
 });

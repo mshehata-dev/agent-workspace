@@ -20,6 +20,7 @@ export interface OpenSandboxHarnessSessionOptions {
   readonly defaultWorkingDirectory: string;
   readonly ports: ReadonlyArray<number>;
   readonly apiKey?: string;
+  readonly opensandboxDomain?: string;
   readonly onStop?: () => Promise<void>;
   readonly onDestroy?: () => Promise<void>;
 }
@@ -113,6 +114,37 @@ async function consumeStreamText(
   return { text, length };
 }
 
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '0.0.0.0', '::1', '[::1]']);
+
+function extractHostname(domainOrUrl: string): string {
+  const trimmed = domainOrUrl.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(/^[a-z]+:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`);
+    return parsed.hostname.toLowerCase();
+  } catch {
+    return trimmed.split(':')[0]?.toLowerCase() ?? '';
+  }
+}
+
+/**
+ * Rewrites `host.docker.internal` direct endpoints to `127.0.0.1` when the API
+ * talks to OpenSandbox over loopback so preview HTTP/WS traffic reaches
+ * host-published container ports directly without losing the `Host` header.
+ */
+export function normalizeDirectHostEndpoint(
+  rawEndpoint: string,
+  opensandboxDomain?: string,
+): string {
+  if (!opensandboxDomain || !LOOPBACK_HOSTS.has(extractHostname(opensandboxDomain))) {
+    return rawEndpoint;
+  }
+  return rawEndpoint.replace(
+    /^((?:https?|wss?):\/\/)?host\.docker\.internal(?=(?::\d+)?(?:\/|$))/i,
+    '$1127.0.0.1',
+  );
+}
+
 function formatEndpointUrl(
   rawEndpoint: string,
   protocol: 'http' | 'https' | 'ws' = 'http',
@@ -135,6 +167,7 @@ export class OpenSandboxHarnessSession implements HarnessV1NetworkSandboxSession
 
   private readonly sandbox: Sandbox;
   private readonly apiKey: string | undefined;
+  private readonly opensandboxDomain: string | undefined;
   private readonly onStop: (() => Promise<void>) | undefined;
   private readonly onDestroy: (() => Promise<void>) | undefined;
 
@@ -144,6 +177,7 @@ export class OpenSandboxHarnessSession implements HarnessV1NetworkSandboxSession
     this.defaultWorkingDirectory = options.defaultWorkingDirectory;
     this.ports = options.ports;
     this.apiKey = options.apiKey;
+    this.opensandboxDomain = options.opensandboxDomain;
     this.onStop = options.onStop;
     this.onDestroy = options.onDestroy;
 
@@ -434,6 +468,52 @@ export class OpenSandboxHarnessSession implements HarnessV1NetworkSandboxSession
       headers['OPEN-SANDBOX-API-KEY'] = this.apiKey;
     }
     return { url, headers };
+  };
+
+  /**
+   * Resolves the container port's direct host-mapped endpoint when available,
+   * bypassing OpenSandbox's `/proxy` hop (which strips `Host` and triggers Vite
+   * `allowedHosts` 403 blocks). Falls back to `getPortEndpoint`.
+   */
+  public readonly getDirectPortEndpoint = async (options: {
+    port: number;
+    protocol?: 'http' | 'https' | 'ws';
+  }): Promise<HarnessV1PortEndpoint> => {
+    const sandboxesApi = (
+      this.sandbox as Sandbox & {
+        sandboxes?: {
+          getSandboxEndpoint?: (
+            sandboxId: string,
+            port: number,
+            useServerProxy?: boolean,
+          ) => Promise<{ endpoint: string; headers?: Record<string, string> }>;
+        };
+      }
+    ).sandboxes;
+
+    if (typeof sandboxesApi?.getSandboxEndpoint === 'function') {
+      try {
+        const direct = await sandboxesApi.getSandboxEndpoint(
+          this.sandbox.id,
+          options.port,
+          false,
+        );
+        if (direct?.endpoint) {
+          const normalized = normalizeDirectHostEndpoint(
+            direct.endpoint,
+            this.opensandboxDomain,
+          );
+          return {
+            url: formatEndpointUrl(normalized, options.protocol ?? 'http'),
+            headers: { ...(direct.headers ?? {}) },
+          };
+        }
+      } catch {
+        // Fall back to configured endpoint resolution below
+      }
+    }
+
+    return this.getPortEndpoint(options);
   };
 
   public readonly getPortUrl = async (options: {

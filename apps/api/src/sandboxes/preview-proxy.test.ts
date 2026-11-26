@@ -13,6 +13,9 @@ import { DatabaseService } from '../database/database.service.js';
 import { chats, sandboxes } from '../database/schema.js';
 import {
   extractChatIdFromPreviewUrl,
+  findStaticHtmlEntry,
+  getStaticMimeType,
+  hasUnbundledModuleScript,
   parseCookieHeader,
   renderWaitingHtml,
   resolvePreviewChatId,
@@ -89,6 +92,24 @@ describe('Preview routing helpers', () => {
     expect(darkHtml).toContain('#0f1115');
     expect(darkHtml).toContain('<meta http-equiv="refresh" content="2" />');
     expect(darkHtml).toContain('Booting &lt;Vite&gt; &amp; App');
+
+    expect(getStaticMimeType('app.js')).toContain('application/javascript');
+    expect(getStaticMimeType('style.css')).toContain('text/css');
+    expect(hasUnbundledModuleScript('<script type="module" src="/src/main.tsx"></script>')).toBe(
+      true,
+    );
+    expect(hasUnbundledModuleScript('<script src="app.js"></script>')).toBe(false);
+    expect(
+      findStaticHtmlEntry([
+        { name: 'hello.html', path: 'hello.html', type: 'file', size: 10 },
+      ]),
+    ).toBe('hello.html');
+    expect(
+      findStaticHtmlEntry([
+        { name: 'vite.config.js', path: 'vite.config.js', type: 'file', size: 10 },
+        { name: 'index.html', path: 'index.html', type: 'file', size: 10 },
+      ]),
+    ).toBeNull();
   });
 });
 
@@ -348,5 +369,119 @@ describe('PreviewProxyService HTTP, root-asset, and WebSocket HMR integration', 
     expect(await assetDownRes.json()).toMatchObject({
       message: 'App preview is not ready yet',
     });
+
+    // 6. preview-status reports live when upstream app port responds
+    const statusRes = await fetch(`${baseUrl}/chats/${chat.id}/preview-status`);
+    expect(statusRes.status).toBe(200);
+    expect(await statusRes.json()).toEqual({ mode: 'live', entryFile: null });
+  });
+
+  it('falls back to static HTML preview when port is closed and skips preview for text-only chats', async () => {
+    const sandboxManager = app.get(SandboxManager);
+    const originalRuntime = (sandboxManager as unknown as { runtime: SandboxRuntimeClient }).runtime;
+    const filesBySandbox: Record<string, Record<string, string>> = {
+      'sbx-static-1': {
+        '/workspace/hello.html': '<h1>Static Greeting</h1><link rel="stylesheet" href="/style.css">',
+        '/workspace/style.css': 'body { color: teal; }',
+      },
+      'sbx-text-1': {
+        '/workspace/story.txt': 'Once upon a time in Kepler-442.',
+      },
+    };
+
+    (sandboxManager as unknown as { runtime: SandboxRuntimeClient }).runtime = {
+      ...originalRuntime,
+      connectSandbox: vi.fn().mockImplementation(async ({ sandboxId }) => {
+        const tree = Object.entries(filesBySandbox[sandboxId] ?? {}).map(([abs, body]) => ({
+          name: abs.replace('/workspace/', ''),
+          path: abs.replace('/workspace/', ''),
+          type: 'file',
+          size: body.length,
+        }));
+        return {
+          id: sandboxId,
+          isHealthy: async () => true,
+          close: async () => undefined,
+          kill: async () => undefined,
+          getEndpoint: async () => ({ endpoint: '127.0.0.1:1' }),
+          commands: {
+            run: vi.fn().mockImplementation(
+              async (
+                _cmd: string,
+                _opts: unknown,
+                handlers: { onStdout?: (msg: { text: string }) => void },
+              ) => {
+                handlers.onStdout?.({ text: JSON.stringify(tree) });
+                return { exitCode: 0 };
+              },
+            ),
+            interrupt: vi.fn(),
+          },
+          files: {
+            readBytes: vi.fn().mockImplementation(async (absPath: string) => {
+              const content = filesBySandbox[sandboxId]?.[absPath];
+              if (content == null) {
+                throw new Error('404 not found');
+              }
+              return new TextEncoder().encode(content);
+            }),
+          },
+        } as unknown as Sandbox;
+      }),
+    };
+
+    try {
+      const staticChatRes = await fetch(`${baseUrl}/chats`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: 'Static HTML Chat' }),
+      });
+      const staticChat = (await staticChatRes.json()) as ChatSummaryDto;
+      createdChatIds.add(staticChat.id);
+
+      await database.db.insert(sandboxes).values({
+        chatId: staticChat.id,
+        containerId: 'sbx-static-1',
+        status: 'ready',
+        previewPort: 8080,
+      });
+
+      const staticStatus = await fetch(`${baseUrl}/chats/${staticChat.id}/preview-status`);
+      expect(staticStatus.status).toBe(200);
+      expect(await staticStatus.json()).toEqual({ mode: 'static', entryFile: 'hello.html' });
+
+      const staticHtml = await fetch(`${baseUrl}/chats/${staticChat.id}/preview/`, {
+        headers: { accept: 'text/html' },
+      });
+      expect(staticHtml.status).toBe(200);
+      expect(staticHtml.headers.get('x-aw-preview-mode')).toBe('static');
+      expect(await staticHtml.text()).toContain('<h1>Static Greeting</h1>');
+
+      const staticCss = await fetch(`${baseUrl}/chats/${staticChat.id}/preview/style.css`);
+      expect(staticCss.status).toBe(200);
+      expect(staticCss.headers.get('content-type')).toContain('text/css');
+      expect(await staticCss.text()).toContain('color: teal');
+
+      const textChatRes = await fetch(`${baseUrl}/chats`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: 'Story Text Chat' }),
+      });
+      const textChat = (await textChatRes.json()) as ChatSummaryDto;
+      createdChatIds.add(textChat.id);
+
+      await database.db.insert(sandboxes).values({
+        chatId: textChat.id,
+        containerId: 'sbx-text-1',
+        status: 'ready',
+        previewPort: 8080,
+      });
+
+      const textStatus = await fetch(`${baseUrl}/chats/${textChat.id}/preview-status`);
+      expect(textStatus.status).toBe(200);
+      expect(await textStatus.json()).toEqual({ mode: 'none', entryFile: null });
+    } finally {
+      (sandboxManager as unknown as { runtime: SandboxRuntimeClient }).runtime = originalRuntime;
+    }
   });
 });

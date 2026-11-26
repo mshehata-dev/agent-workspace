@@ -8,8 +8,11 @@ import {
   Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
 import { posix } from 'node:path';
 import type {
+  PreviewStatusDto,
   SandboxDto,
   WorkspaceFileContentDto,
   WorkspaceFileNode,
@@ -21,6 +24,11 @@ import { env } from '../config/env.js';
 import { DatabaseService } from '../database/database.service.js';
 import { sandboxes, type SandboxRow } from '../database/schema.js';
 import { OpenSandboxHarnessSession } from './opensandbox-harness-session.js';
+import {
+  findStaticHtmlEntry,
+  getStaticMimeType,
+  hasUnbundledModuleScript,
+} from './preview-routing.js';
 import {
   createOpenSandboxRuntimeClient,
   SANDBOX_RUNTIME,
@@ -342,17 +350,29 @@ process.stdout.write(JSON.stringify(walk(root, 0)));
     return JSON.parse(result.stdout || '[]') as WorkspaceFileNode[];
   }
 
-  async readFile(chatId: string, requestedPath: string): Promise<WorkspaceFileContentDto> {
+  async readRawWorkspaceFile(
+    chatId: string,
+    requestedPath: string,
+  ): Promise<{ relativePath: string; bytes: Uint8Array } | null> {
     const session = await this.getAliveSessionOrThrow(chatId);
     const rootDir = posix.normalize(env.SANDBOX_WORKSPACE_DIR);
     const { absolutePath, relativePath } = sanitizeWorkspacePath(rootDir, requestedPath);
 
     const bytes = await session.readBinaryFile({ path: absolutePath });
     if (bytes === null) {
+      return null;
+    }
+
+    return { relativePath, bytes };
+  }
+
+  async readFile(chatId: string, requestedPath: string): Promise<WorkspaceFileContentDto> {
+    const raw = await this.readRawWorkspaceFile(chatId, requestedPath);
+    if (!raw) {
       throw new NotFoundException(`File not found: ${requestedPath}`);
     }
 
-    return decodeWorkspaceFileContent(relativePath, bytes);
+    return decodeWorkspaceFileContent(raw.relativePath, raw.bytes);
   }
 
   async getPreviewTarget(chatId: string): Promise<{
@@ -367,13 +387,160 @@ process.stdout.write(JSON.stringify(walk(root, 0)));
 
     const session = await this.getAliveSessionOrThrow(chatId);
     const port = row.previewPort ?? env.SANDBOX_DEV_PORT;
-    const endpoint = await session.getPortEndpoint({ port, protocol: 'http' });
+    const endpoint = await session.getDirectPortEndpoint({ port, protocol: 'http' });
 
     return {
       targetUrl: endpoint.url,
       headers: { ...(endpoint.headers ?? {}) },
       port,
     };
+  }
+
+  async resolveStaticPreviewAsset(
+    chatId: string,
+    rawUrlPath: string,
+  ): Promise<{ bytes: Uint8Array; contentType: string; entryPath: string } | null> {
+    const row = await this.getSandboxRow(chatId);
+    if (!row || !row.containerId || row.status !== 'ready') {
+      return null;
+    }
+
+    const rawPath = (rawUrlPath.split('?')[0] ?? '/').trim();
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(rawPath);
+    } catch {
+      return null;
+    }
+
+    const cleanRel = decoded.replace(/^\/+/, '');
+    if (!cleanRel || cleanRel.endsWith('/')) {
+      const files = await this.listFiles(chatId).catch(() => []);
+      const entry = findStaticHtmlEntry(files);
+      if (!entry) return null;
+
+      const raw = await this.readRawWorkspaceFile(chatId, entry).catch(() => null);
+      if (!raw) return null;
+
+      const html = new TextDecoder('utf-8', { fatal: false }).decode(raw.bytes);
+      if (hasUnbundledModuleScript(html)) return null;
+
+      return {
+        bytes: raw.bytes,
+        contentType: getStaticMimeType(entry),
+        entryPath: entry,
+      };
+    }
+
+    if (
+      cleanRel.startsWith('@vite') ||
+      cleanRel.startsWith('@fs') ||
+      /\.(?:tsx?|jsx)$/i.test(cleanRel)
+    ) {
+      return null;
+    }
+
+    const raw = await this.readRawWorkspaceFile(chatId, cleanRel).catch(() => null);
+    if (!raw) return null;
+
+    if (/\.(?:html|htm)$/i.test(raw.relativePath)) {
+      const html = new TextDecoder('utf-8', { fatal: false }).decode(raw.bytes);
+      if (hasUnbundledModuleScript(html)) return null;
+    }
+
+    return {
+      bytes: raw.bytes,
+      contentType: getStaticMimeType(raw.relativePath),
+      entryPath: raw.relativePath,
+    };
+  }
+
+  async getPreviewStatus(chatId: string): Promise<PreviewStatusDto> {
+    const row = await this.getSandboxRow(chatId);
+    if (!row || !row.containerId || row.status !== 'ready') {
+      return { mode: 'none', entryFile: null };
+    }
+
+    let target: { targetUrl: string; headers: Record<string, string>; port: number };
+    try {
+      target = await this.getPreviewTarget(chatId);
+    } catch {
+      return { mode: 'none', entryFile: null };
+    }
+
+    if (await this.probeHttpEndpoint(target.targetUrl, target.headers, target.port)) {
+      return { mode: 'live', entryFile: null };
+    }
+
+    try {
+      const files = await this.listFiles(chatId);
+      const entry = findStaticHtmlEntry(files);
+      if (entry) {
+        const raw = await this.readRawWorkspaceFile(chatId, entry);
+        if (raw) {
+          const html = new TextDecoder('utf-8', { fatal: false }).decode(raw.bytes);
+          if (!hasUnbundledModuleScript(html)) {
+            return { mode: 'static', entryFile: entry };
+          }
+        }
+      }
+    } catch {
+      // Ignore transient sandbox file probe errors
+    }
+
+    return { mode: 'none', entryFile: null };
+  }
+
+  private probeHttpEndpoint(
+    targetUrl: string,
+    headers: Record<string, string>,
+    port: number,
+  ): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        resolve(ok);
+      };
+
+      try {
+        const parsed = new URL(targetUrl);
+        const reqFn = parsed.protocol === 'https:' ? httpsRequest : httpRequest;
+        const req = reqFn(
+          {
+            protocol: parsed.protocol,
+            hostname: parsed.hostname,
+            port: parsed.port || undefined,
+            path: `${parsed.pathname.replace(/\/+$/, '') || ''}/`,
+            method: 'GET',
+            headers: {
+              ...headers,
+              host: `localhost:${port}`,
+            },
+            timeout: 600,
+          },
+          (res) => {
+            const status = res.statusCode ?? 502;
+            const contentType = String(res.headers['content-type'] ?? '').toLowerCase();
+            res.destroy();
+            const isProxyDown =
+              status === 502 ||
+              status === 504 ||
+              (status === 503 && contentType.includes('application/json'));
+            finish(!isProxyDown && status < 500);
+          },
+        );
+        req.on('timeout', () => {
+          req.destroy();
+          finish(false);
+        });
+        req.on('error', () => finish(false));
+        req.end();
+      } catch {
+        finish(false);
+      }
+    });
   }
 
   /**
@@ -687,6 +854,7 @@ process.stdout.write(JSON.stringify(walk(root, 0)));
       defaultWorkingDirectory: env.SANDBOX_WORKSPACE_DIR,
       ports: [BRIDGE_PORT, env.SANDBOX_DEV_PORT],
       apiKey: env.OPENSANDBOX_API_KEY || undefined,
+      opensandboxDomain: env.OPENSANDBOX_DOMAIN,
       onStop: async () => {
         await this.release(sandbox.id);
       },
