@@ -99,6 +99,7 @@ const STARTER_PROMPTS = [
 
 interface ExtractedTurnTelemetry {
   activeDurationMs: number | null;
+  stopped: boolean;
 }
 
 function extractTurnTelemetry(metadata: unknown): ExtractedTurnTelemetry | null {
@@ -106,9 +107,10 @@ function extractTurnTelemetry(metadata: unknown): ExtractedTurnTelemetry | null 
   const rec = metadata as Record<string, unknown>;
   const activeDurationMs =
     typeof rec['activeDurationMs'] === 'number' ? rec['activeDurationMs'] : null;
+  const stopped = rec['stopped'] === true;
 
-  if (activeDurationMs === null) return null;
-  return { activeDurationMs };
+  if (activeDurationMs === null && !stopped) return null;
+  return { activeDurationMs, stopped };
 }
 
 function AttachmentPreviewStrip() {
@@ -196,14 +198,22 @@ function getToolKindIcon(kind: 'read' | 'write' | 'run' | 'search' | 'web' | 'ot
 }
 
 function TurnTelemetryBadge({ telemetry }: { telemetry: ExtractedTurnTelemetry }) {
-  if (telemetry.activeDurationMs === null) return null;
+  if (!telemetry.stopped && telemetry.activeDurationMs === null) return null;
 
   return (
-    <div className="mt-1 flex items-center">
-      <span className="inline-flex items-center gap-1.5 rounded-full border border-border/60 bg-muted/40 px-2.5 py-0.5 text-[11px] text-muted-foreground">
-        <Clock className="size-3 shrink-0" aria-hidden="true" />
-        <span>Worked for {formatDurationMs(telemetry.activeDurationMs)}</span>
-      </span>
+    <div className="mt-1 flex flex-wrap items-center gap-1.5">
+      {telemetry.stopped && (
+        <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/30 bg-amber-500/10 px-2.5 py-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-200">
+          <Square className="size-2.5 shrink-0 fill-current" aria-hidden="true" />
+          <span>Stopped by user</span>
+        </span>
+      )}
+      {telemetry.activeDurationMs !== null && (
+        <span className="inline-flex items-center gap-1.5 rounded-full border border-border/60 bg-muted/40 px-2.5 py-0.5 text-[11px] text-muted-foreground">
+          <Clock className="size-3 shrink-0" aria-hidden="true" />
+          <span>Worked for {formatDurationMs(telemetry.activeDurationMs)}</span>
+        </span>
+      )}
     </div>
   );
 }
@@ -229,6 +239,13 @@ const MemoizedMessageRow = memo(
       message.role === 'assistant' && !isStreamingAssistant
         ? extractTurnTelemetry(message.metadata)
         : null;
+    const hasRenderableParts = message.parts.some(
+      (part) =>
+        (part.type === 'text' && part.text.length > 0) ||
+        (part.type === 'reasoning' && part.text.length > 0) ||
+        part.type === 'file' ||
+        isToolUIPart(part),
+    );
 
     return (
       <Message from={message.role}>
@@ -329,6 +346,12 @@ const MemoizedMessageRow = memo(
             return null;
           })}
 
+          {!hasRenderableParts && telemetry?.stopped && (
+            <p className="text-xs text-muted-foreground">
+              Response stopped by user.
+            </p>
+          )}
+
           {telemetry && <TurnTelemetryBadge telemetry={telemetry} />}
         </MessageContent>
       </Message>
@@ -388,6 +411,8 @@ export function ChatPane({
         prepareSendMessagesRequest: ({ id, messages, body }) => ({
           api: `/api/chats/${id}/messages`,
           body: {
+            harness: latestSelectionRef.current.harness,
+            model: latestSelectionRef.current.model,
             ...body,
             id,
             messages,
@@ -447,6 +472,16 @@ export function ChatPane({
 
   messagesRef.current = messages;
 
+  const isBusy = status === 'submitted' || status === 'streaming';
+  const lastSyncedInitialRef = useRef<UIMessage[]>(initialMessages);
+  useEffect(() => {
+    if (isBusy || submittingRef.current) return;
+    if (initialMessages !== lastSyncedInitialRef.current) {
+      lastSyncedInitialRef.current = initialMessages;
+      setMessages(initialMessages);
+    }
+  }, [initialMessages, isBusy, setMessages]);
+
   const completedToolCount = useMemo(() => {
     let count = 0;
     for (const msg of messages) {
@@ -469,7 +504,6 @@ export function ChatPane({
     }
   }, [completedToolCount]);
 
-  const isBusy = status === 'submitted' || status === 'streaming';
   const isServerTurnRunning =
     activeTurn?.status === 'RUNNING' || activeTurn?.status === 'STARTING_SANDBOX';
   const canStopTurn = isBusy || isServerTurnRunning;

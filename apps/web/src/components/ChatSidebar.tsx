@@ -34,6 +34,7 @@ interface ChatSidebarProps {
   chats: ChatSummaryDto[];
   activeChatId: string | null;
   creating: boolean;
+  loading?: boolean;
   onSelectChat: (chatId: string) => void;
   onCreateChat: () => void;
   onRenameChat: (chatId: string, title: string) => Promise<void>;
@@ -59,6 +60,7 @@ export function ChatSidebar({
   chats,
   activeChatId,
   creating,
+  loading = false,
   onSelectChat,
   onCreateChat,
   onRenameChat,
@@ -107,7 +109,21 @@ export function ChatSidebar({
       </div>
 
       <nav aria-label="Chat history" className="scroller flex-1 overflow-y-auto px-2.5 pb-3">
-        {chats.length === 0 ? (
+        {loading && chats.length === 0 ? (
+          <div
+            className="flex flex-col items-center gap-2 px-3 py-10 text-center"
+            role="status"
+            aria-label="Loading conversations"
+          >
+            <div
+              className="h-4 w-4 animate-spin rounded-full border-2 border-muted-foreground/30 border-t-primary"
+              aria-hidden="true"
+            />
+            <p className="text-xs text-muted-foreground">
+              Loading conversations…
+            </p>
+          </div>
+        ) : chats.length === 0 ? (
           <div className="flex flex-col items-center gap-2 px-3 py-10 text-center">
             <MessageSquare className="size-5 text-muted-foreground/60" aria-hidden="true" />
             <p className="text-xs text-muted-foreground">

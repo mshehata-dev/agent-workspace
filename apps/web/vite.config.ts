@@ -5,6 +5,9 @@ import { defineConfig } from 'vite';
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  optimizeDeps: {
+    exclude: ['@agent-workspace/shared'],
+  },
   resolve: {
     alias: {
       '@': resolve(import.meta.dirname, './src'),

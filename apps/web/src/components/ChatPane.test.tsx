@@ -151,4 +151,40 @@ describe('ChatPane', () => {
     expect(html).toContain('aria-label="Stop response"');
     expect(html).toContain('Preparing your workspace…');
   });
+
+  it('renders clear Stopped by user feedback when a turn is cancelled before generating output', () => {
+    const html = renderToStaticMarkup(
+      <TooltipProvider>
+        <ChatPane
+          chat={sampleChat}
+          sandbox={null}
+          activeTurn={null}
+          initialMessages={[
+            {
+              id: 'u-stop-early',
+              role: 'user',
+              parts: [{ type: 'text', text: 'Create a CV generator' }],
+            },
+            {
+              id: 'a-stop-early',
+              role: 'assistant',
+              parts: [],
+              metadata: {
+                stopped: true,
+                activeDurationMs: 1_200,
+              },
+            },
+          ]}
+          apiConfigured
+          onTurnFinished={vi.fn()}
+          onToolActivity={vi.fn()}
+          onHarnessSettingsChange={vi.fn()}
+        />
+      </TooltipProvider>,
+    );
+
+    expect(html).toContain('Response stopped by user.');
+    expect(html).toContain('Stopped by user');
+    expect(html).toContain('Worked for 1s');
+  });
 });

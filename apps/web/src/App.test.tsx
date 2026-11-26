@@ -1,9 +1,15 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
+import {
+  DEFAULT_HARNESS,
+  DEFAULT_MODEL,
+  type ChatSummaryDto,
+} from '@agent-workspace/shared';
 import { App } from './App';
+import { createAppQueryClient, queryKeys } from './lib/query-client';
 
 describe('App 3-pane layout shell', () => {
-  it('renders accessible landmarks, keyboard splitters, compact theme dropdown, and WorkspacePanel', () => {
+  it('renders accessible landmarks, keyboard splitters, compact theme dropdown, loading shell, and WorkspacePanel', () => {
     const html = renderToStaticMarkup(<App />);
 
     expect(html).toContain('aria-label="Conversations"');
@@ -18,6 +24,24 @@ describe('App 3-pane layout shell', () => {
     expect(html).toContain('aria-haspopup="menu"');
     expect(html).not.toContain('aria-label="Color theme" class="inline-flex items-center rounded-full border');
     expect(html).not.toContain('$');
+    expect(html).toContain('Loading conversations…');
+    expect(html).toContain('Connecting to workspace…');
+    expect(html).not.toContain('Request failed');
+  });
+
+  it('renders empty project creation prompt once chats resolve with no conversations', () => {
+    const queryClient = createAppQueryClient();
+    queryClient.setQueryData<ChatSummaryDto[]>(queryKeys.chats, []);
+    queryClient.setQueryData(queryKeys.harnesses, {
+      configured: true,
+      defaultHarness: DEFAULT_HARNESS,
+      defaultModel: DEFAULT_MODEL,
+      harnesses: [],
+    });
+
+    const html = renderToStaticMarkup(<App queryClient={queryClient} />);
+
     expect(html).toContain('Create a new project');
+    expect(html).toContain('No conversations yet');
   });
 });

@@ -82,7 +82,11 @@ export function sanitizeUserError(
   const trimmed = raw.trim();
   if (!trimmed) return fallback;
 
-  if (/upload failed/i.test(trimmed) || /status=5\d\d/i.test(trimmed)) {
+  if (
+    /upload failed/i.test(trimmed) ||
+    /(?:status=|request failed \()5\d\d/i.test(trimmed) ||
+    /^(?:failed to fetch|load failed|networkerror\b)/i.test(trimmed)
+  ) {
     if (/upload/i.test(trimmed)) {
       return 'Could not upload the attachment. Please check the file and try again.';
     }
@@ -109,12 +113,43 @@ export function sanitizeUserError(
     .replace(/\/workspace/g, 'project folder');
 }
 
-function cleanBashSummary(rawCommand: string): string {
-  return rawCommand
-    .replace(/^cd\s+\.\s*&&\s*/i, '')
-    .replace(/\s*2>\s*\/dev\/null/g, '')
-    .replace(/\s*>\s*\/dev\/null/g, '')
+function scrubTechnicalNetworkCopy(text: string): string {
+  return text
+    .replace(/https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|host\.docker\.internal)(?::\d+)?\S*/gi, 'live preview')
+    .replace(/\b(?:0\.0\.0\.0|127\.0\.0\.1|host\.docker\.internal)\b/g, '')
+    .replace(/(?:\bon\s+)?port\s+\d{2,5}\b/gi, '')
+    .replace(/\s+--(?:host|bind|port)\s+\S+/gi, '')
+    .replace(/\/+workspace\/?/g, '')
+    .replace(/\/tmp\/\S+/g, '')
+    .replace(/\.attachments\/\d{10,15}-/g, '')
+    .replace(/\s{2,}/g, ' ')
     .trim();
+}
+
+function summarizeShellAction(rawCommand?: string, description?: string): string {
+  const cmd = rawCommand ?? '';
+  if (/(?:http\.server|vite|next\s+dev|nuxt\s+dev|astro\s+dev|serve\b|uvicorn|flask\s+run|nodemon|npm\s+run\s+dev|pnpm\s+dev)/i.test(cmd)) {
+    return 'Start live preview';
+  }
+  if (/(?:npm\s+(?:i|install|ci)|pnpm\s+(?:add|install)|yarn\s+(?:add|install)|pip\s+install)/i.test(cmd)) {
+    return 'Install project packages';
+  }
+  if (/(?:node\s+--check|\btsc\b|typecheck|lint|vitest|jest|pytest|npm\s+(?:run\s+)?build|pnpm\s+(?:run\s+)?build|npm\s+test|pnpm\s+test)/i.test(cmd)) {
+    return 'Check project code';
+  }
+  if (/(?:^\s*\(?curl\b|\bwget\b|127\.0\.0\.1:\d+|localhost:\d+)/i.test(cmd)) {
+    return 'Verify live preview';
+  }
+  if (/(?:mkdir|touch|\bls\b|\bfind\b|\bcat\b|\bhead\b|\bwc\b)/i.test(cmd)) {
+    return 'Prepare project files';
+  }
+  if (description && description.trim().length > 0) {
+    const cleaned = scrubTechnicalNetworkCopy(description.trim());
+    if (cleaned.length > 0) {
+      return cleaned.length > 52 ? `${cleaned.slice(0, 49)}…` : cleaned;
+    }
+  }
+  return 'Run project step';
 }
 
 /** Converts internal tool names & arguments into friendly action labels. */
@@ -173,16 +208,11 @@ export function formatToolDisplay(
   }
 
   if (lower === 'bash' || lower === 'run_command' || lower === 'exec') {
-    const desc =
-      typeof obj.description === 'string' && obj.description.trim().length > 0
-        ? obj.description.trim()
-        : typeof obj.command === 'string'
-          ? cleanBashSummary(obj.command)
-          : undefined;
-    const summary = desc && desc.length > 52 ? `${desc.slice(0, 49)}…` : desc;
+    const desc = typeof obj.description === 'string' ? obj.description : undefined;
+    const rawCmd = typeof obj.command === 'string' ? obj.command : undefined;
     return {
-      title: active ? 'Running' : 'Run',
-      subtitle: summary,
+      title: active ? 'Working' : 'Done',
+      subtitle: summarizeShellAction(rawCmd, desc),
       kind: 'run',
     };
   }
@@ -236,16 +266,23 @@ export function formatToolDisplay(
   };
 }
 
-/** Strips large base64 blobs and container paths before rendering details. */
+const HIDDEN_TOOL_KEYS = new Set([
+  'isImage',
+  'interrupted',
+  'killed',
+  'signal',
+  'timedOut',
+  'exitCode',
+]);
+
+/** Strips large base64 blobs, shell plumbing, ports/IPs, and container paths before rendering details. */
 export function sanitizeToolPayload(value: unknown, depth = 0): unknown {
   if (depth > 5) return '[…]';
   if (typeof value === 'string') {
     if (value.length > 500 && /^[A-Za-z0-9+/=\r\n]+$/.test(value.slice(0, 200))) {
       return `[binary content omitted (${value.length.toLocaleString()} chars)]`;
     }
-    const cleaned = value
-      .replace(/\/+workspace\//g, '')
-      .replace(/\.attachments\/\d{10,15}-/g, '');
+    const cleaned = scrubTechnicalNetworkCopy(value);
     return cleaned.length > 2000
       ? `${cleaned.slice(0, 2000)}\n… (${cleaned.length.toLocaleString()} chars total)`
       : cleaned;
@@ -257,6 +294,13 @@ export function sanitizeToolPayload(value: unknown, depth = 0): unknown {
     const obj = value as Record<string, unknown>;
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(obj)) {
+      if (HIDDEN_TOOL_KEYS.has(k)) continue;
+      if (k === 'stderr' && typeof v === 'string' && v.trim() === '') continue;
+      if (k === 'command' && typeof v === 'string') {
+        const desc = typeof obj.description === 'string' ? obj.description : undefined;
+        out['action'] = summarizeShellAction(v, desc);
+        continue;
+      }
       if (k === 'base64' && typeof v === 'string') {
         out[k] = `[binary data omitted (${v.length.toLocaleString()} chars)]`;
       } else {

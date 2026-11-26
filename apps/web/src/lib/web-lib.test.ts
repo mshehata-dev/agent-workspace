@@ -109,19 +109,30 @@ describe('Human-friendly formatters & sanitizers', () => {
     const largeB64 = 'A'.repeat(600);
     const cleaned = sanitizeToolPayload({
       base64: largeB64,
+      command: 'nohup python3 -m http.server 8080 --bind 0.0.0.0 >/tmp/server.log 2>&1 &',
+      stdout: 'Serving on http://127.0.0.1:8080 ok',
+      stderr: '',
+      isImage: false,
+      interrupted: false,
       nested: { path: '/workspace/.attachments/1795649082987-img.png' },
-    }) as { base64: string; nested: { path: string } };
+    }) as Record<string, unknown>;
 
     expect(cleaned.base64).toContain('[binary data omitted');
-    expect(cleaned.nested.path).toBe('img.png');
+    expect(cleaned.action).toBe('Start live preview');
+    expect(cleaned.command).toBeUndefined();
+    expect(cleaned.isImage).toBeUndefined();
+    expect(cleaned.interrupted).toBeUndefined();
+    expect(cleaned.stderr).toBeUndefined();
+    expect(String(cleaned.stdout)).not.toMatch(/8080|127\.0\.0\.1|0\.0\.0\.0/);
+    expect((cleaned.nested as { path: string }).path).toBe('img.png');
   });
 
-  it('maps internal agent tool calls to readable present/past action headers', () => {
+  it('maps internal agent tool calls to readable present/past action headers without exposing commands or ports', () => {
     expect(
-      formatToolDisplay('bash', { command: 'cd . && pnpm dev 2>/dev/null' }, 'input-available'),
+      formatToolDisplay('bash', { command: 'cd . && pnpm dev --host 0.0.0.0 --port 8080 2>/dev/null' }, 'input-available'),
     ).toEqual({
-      title: 'Running',
-      subtitle: 'pnpm dev',
+      title: 'Working',
+      subtitle: 'Start live preview',
       kind: 'run',
     });
 
@@ -132,5 +143,16 @@ describe('Human-friendly formatters & sanitizers', () => {
       subtitle: 'index.html',
       kind: 'write',
     });
+  });
+});
+
+describe('sanitizeUserError transient backend HTTP and network errors', () => {
+  it('hides raw Request failed (502) and fetch errors behind calm user copy', () => {
+    const gatewayMsg = sanitizeUserError('Request failed (502)');
+    expect(gatewayMsg).not.toContain('502');
+    expect(gatewayMsg).toContain('temporary issue');
+
+    const networkMsg = sanitizeUserError('Failed to fetch');
+    expect(networkMsg).toContain('temporary issue');
   });
 });

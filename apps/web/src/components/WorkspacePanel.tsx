@@ -399,6 +399,9 @@ export function WorkspacePanel({
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const filesSplitRef = useRef<HTMLDivElement>(null);
   const treeDragRef = useRef<{ startX: number; startWidth: number } | null>(null);
+  const isWaitingPreviewRef = useRef(false);
+  const prevTabRef = useRef<WorkspaceTab>('preview');
+  const prevTurnActiveRef = useRef(isTurnActive);
 
   const previewTabId = useId();
   const filesTabId = useId();
@@ -519,6 +522,48 @@ export function WorkspacePanel({
   const hasWorkspaceFiles = totalFilesCount > 0;
   const canShowLivePreview = sandbox?.status === 'ready' && hasWorkspaceFiles;
   const allDirPaths = useMemo(() => collectDirectoryPaths(files), [files]);
+
+  const handleIframeLoad = () => {
+    try {
+      const doc = iframeRef.current?.contentDocument;
+      isWaitingPreviewRef.current = Boolean(
+        doc?.documentElement?.hasAttribute('data-aw-waiting'),
+      );
+    } catch {
+      isWaitingPreviewRef.current = false;
+    }
+  };
+
+  useEffect(() => {
+    isWaitingPreviewRef.current = canShowLivePreview;
+  }, [chatId, canShowLivePreview]);
+
+  useEffect(() => {
+    const justSwitchedToPreview =
+      prevTabRef.current !== 'preview' && activeTab === 'preview';
+    const turnJustFinished = prevTurnActiveRef.current && !isTurnActive;
+    prevTabRef.current = activeTab;
+    prevTurnActiveRef.current = isTurnActive;
+
+    if (
+      canShowLivePreview &&
+      isWaitingPreviewRef.current &&
+      (justSwitchedToPreview || turnJustFinished)
+    ) {
+      setPreviewTick((t) => t + 1);
+    }
+  }, [activeTab, canShowLivePreview, isTurnActive]);
+
+  useEffect(() => {
+    if (!canShowLivePreview) return;
+    const onVisibilityChange = () => {
+      if (!document.hidden && isWaitingPreviewRef.current) {
+        setPreviewTick((t) => t + 1);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, [canShowLivePreview]);
   const filteredFiles = useMemo(
     () => filterTreeNodes(files, fileQuery),
     [files, fileQuery],
@@ -823,6 +868,7 @@ export function WorkspacePanel({
                 key={`${chatId}-${previewTick}`}
                 title="App preview"
                 src={previewUrl}
+                onLoad={handleIframeLoad}
                 className={cn(
                   'size-full border-0 bg-background',
                   isResizing && 'pointer-events-none',

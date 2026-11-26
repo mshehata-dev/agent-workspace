@@ -7,12 +7,20 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import {
+  QueryClient,
+  QueryClientProvider,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query';
+import {
+  DEFAULT_HARNESS,
+  DEFAULT_MODEL,
   HARNESS_CATALOG,
   type ChatDetailDto,
   type ChatSummaryDto,
   type HarnessId,
   type SandboxDto,
-  type WorkspaceFileContentDto,
   type WorkspaceFileNode,
 } from '@agent-workspace/shared';
 import type { UIMessage } from 'ai';
@@ -42,8 +50,9 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from '@/components/ui/tooltip';
-import { ApiError, apiClient, type HarnessesCatalogResponse } from '@/lib/api';
+import { ApiError, apiClient } from '@/lib/api';
 import { sanitizeUserError } from '@/lib/humanize';
+import { createAppQueryClient, queryKeys } from '@/lib/query-client';
 import { useTheme, type ThemePreference } from '@/lib/theme';
 import { cn } from '@/lib/utils';
 
@@ -117,21 +126,32 @@ function isSameSandboxState(a: SandboxDto | null, b: SandboxDto | null): boolean
   );
 }
 
-export function App() {
+const EMPTY_CHATS: ChatSummaryDto[] = [];
+const EMPTY_FILES: WorkspaceFileNode[] = [];
+
+export interface AppProps {
+  queryClient?: QueryClient;
+}
+
+export function App({ queryClient }: AppProps = {}) {
+  const [client] = useState(() => queryClient ?? createAppQueryClient());
+  return (
+    <QueryClientProvider client={client}>
+      <AppWorkspace />
+    </QueryClientProvider>
+  );
+}
+
+function AppWorkspace() {
+  const queryClient = useQueryClient();
   const { preference, resolvedTheme, setPreference } = useTheme();
 
-  const [chats, setChats] = useState<ChatSummaryDto[]>([]);
   const [activeChatId, setActiveChatId] = useState<string | null>(() =>
     readInitialChatId(),
   );
-  const [chatDetail, setChatDetail] = useState<ChatDetailDto | null>(null);
-  const [sandbox, setSandbox] = useState<SandboxDto | null>(null);
-  const [harnessesInfo, setHarnessesInfo] =
-    useState<HarnessesCatalogResponse | null>(null);
-
-  const [creatingChat, setCreatingChat] = useState(false);
-  const [loadingChat, setLoadingChat] = useState(false);
-  const [appError, setAppError] = useState<string | null>(null);
+  const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [dismissedQueryError, setDismissedQueryError] = useState(false);
 
   const [showSidebar, setShowSidebar] = useState(true);
   const [showWorkspace, setShowWorkspace] = useState(true);
@@ -161,17 +181,6 @@ export function App() {
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
     typeof window !== 'undefined' ? window.innerWidth : 1440,
   );
-
-  const [files, setFiles] = useState<WorkspaceFileNode[]>([]);
-  const [filesLoading, setFilesLoading] = useState(false);
-  const [filesError, setFilesError] = useState<string | null>(null);
-  const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
-  const [selectedFileContent, setSelectedFileContent] =
-    useState<WorkspaceFileContentDto | null>(null);
-  const [fileContentLoading, setFileContentLoading] = useState(false);
-  const [fileContentError, setFileContentError] = useState<string | null>(null);
-  const [verifyingSandbox, setVerifyingSandbox] = useState(false);
-  const [resettingSandbox, setResettingSandbox] = useState(false);
 
   const filesRefreshTimerRef = useRef<number | null>(null);
   const dragStateRef = useRef<{
@@ -344,326 +353,418 @@ export function App() {
     }
   };
 
-  const refreshChats = useCallback(async (): Promise<ChatSummaryDto[]> => {
-    const list = await apiClient.listChats();
-    setChats(list);
-    return list;
-  }, []);
+  const harnessesQuery = useQuery({
+    queryKey: queryKeys.harnesses,
+    queryFn: () => apiClient.getHarnesses(),
+    staleTime: 60_000,
+  });
 
-  const syncSandboxState = useCallback(
-    (chatId: string, next: SandboxDto | null) => {
-      setSandbox((prev) => (isSameSandboxState(prev, next) ? prev : next));
-      const nextStatus = next?.status ?? null;
-      setChats((prev) =>
-        prev.map((c) =>
-          c.id === chatId && c.sandboxStatus !== nextStatus
-            ? { ...c, sandboxStatus: nextStatus }
-            : c,
-        ),
-      );
-    },
-    [],
-  );
+  const chatsQuery = useQuery({
+    queryKey: queryKeys.chats,
+    queryFn: () => apiClient.listChats(),
+  });
 
-  const refreshWorkspaceFiles = useCallback(async (chatId: string) => {
-    setFilesLoading(true);
-    setFilesError(null);
-    try {
-      const nextFiles = await apiClient.listWorkspaceFiles(chatId);
-      setFiles(nextFiles);
-    } catch (err) {
-      setFilesError(
-        err instanceof Error ? err.message : 'Failed to inspect workspace files',
-      );
-    } finally {
-      setFilesLoading(false);
-    }
-  }, []);
+  const harnessesInfo = harnessesQuery.data ?? null;
+  const chats = chatsQuery.data ?? EMPTY_CHATS;
+  const validActiveChatId =
+    activeChatId && chats.some((c) => c.id === activeChatId)
+      ? activeChatId
+      : null;
 
-  const loadChatDetail = useCallback(
-    async (chatId: string) => {
-      setLoadingChat(true);
-      setAppError(null);
-      try {
-        const detail = await apiClient.getChatDetail(chatId);
-        setChatDetail(detail);
-        syncSandboxState(chatId, detail.sandbox);
-
-        if (detail.sandbox?.status === 'ready') {
-          await refreshWorkspaceFiles(chatId);
-        } else {
-          setFiles([]);
-        }
-      } catch (err) {
-        setAppError(
-          err instanceof Error ? err.message : 'Failed to load conversation',
-        );
-      } finally {
-        setLoadingChat(false);
-      }
-    },
-    [refreshWorkspaceFiles, syncSandboxState],
-  );
-
-  // Initial bootstrap: harness config + conversation list + active chat selection.
+  // Keep activeChatId aligned with fetched chats once the conversation list loads.
   useEffect(() => {
-    let cancelled = false;
-    void (async () => {
-      try {
-        const [catalog, list] = await Promise.all([
-          apiClient.getHarnesses(),
-          refreshChats(),
-        ]);
-        if (cancelled) return;
-        setHarnessesInfo(catalog);
-
-        const targetId =
-          activeChatId && list.some((c) => c.id === activeChatId)
-            ? activeChatId
-            : (list[0]?.id ?? null);
-
-        setActiveChatId(targetId);
-        persistActiveChatId(targetId);
-
-        if (targetId) {
-          await loadChatDetail(targetId);
-        }
-      } catch (err) {
-        if (!cancelled) {
-          setAppError(
-            err instanceof Error
-              ? err.message
-              : 'Failed to connect to assistant service',
-          );
-        }
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-    };
-    // Run once on initial mount
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  // Poll environment status while preparing or while a turn is active.
-  useEffect(() => {
-    const turnStatus = chatDetail?.activeTurn?.status;
-    const isTurnActive =
-      turnStatus === 'STARTING_SANDBOX' || turnStatus === 'RUNNING';
-    const isSandboxTransitioning =
-      sandbox?.status === 'creating' ||
-      sandbox?.status === 'warm' ||
-      sandbox?.status === 'stopping';
-
-    if (!activeChatId || (!isTurnActive && !isSandboxTransitioning)) {
+    if (!chatsQuery.data) return;
+    if (
+      activeChatId !== null &&
+      chatsQuery.data.some((c) => c.id === activeChatId)
+    ) {
       return;
     }
+    const fallbackId = chatsQuery.data[0]?.id ?? null;
+    setActiveChatId(fallbackId);
+    persistActiveChatId(fallbackId);
+    setSelectedFilePath(null);
+  }, [activeChatId, chatsQuery.data]);
 
-    const timer = window.setInterval(() => {
-      void (async () => {
-        try {
-          const next = await apiClient.getSandboxStatus(activeChatId);
-          if (next) {
-            syncSandboxState(activeChatId, next);
-          }
-        } catch {
-          // Ignore transient polling failures
-        }
-      })();
-    }, 2500);
+  const chatDetailQuery = useQuery({
+    queryKey: queryKeys.chatDetail(validActiveChatId ?? '__none__'),
+    queryFn: () => apiClient.getChatDetail(validActiveChatId!),
+    enabled: validActiveChatId !== null,
+  });
 
-    return () => window.clearInterval(timer);
-  }, [activeChatId, chatDetail?.activeTurn?.status, sandbox?.status, syncSandboxState]);
+  const chatDetail = chatDetailQuery.data ?? null;
 
-  const handleSelectChat = useCallback(
-    async (chatId: string) => {
-      if (chatId === activeChatId && chatDetail?.chat.id === chatId) return;
-      setActiveChatId(chatId);
-      persistActiveChatId(chatId);
-      setFiles([]);
-      setSelectedFilePath(null);
-      setSelectedFileContent(null);
-      setFileContentError(null);
-      await loadChatDetail(chatId);
+  const sandboxQuery = useQuery({
+    queryKey: queryKeys.sandbox(validActiveChatId ?? '__none__'),
+    queryFn: () => apiClient.getSandboxStatus(validActiveChatId!),
+    enabled: validActiveChatId !== null && chatDetail !== null,
+    retry: 1,
+    refetchInterval: (query) => {
+      const currentSandbox = query.state.data ?? chatDetail?.sandbox ?? null;
+      const turnStatus = chatDetail?.activeTurn?.status;
+      const isTurnActive =
+        turnStatus === 'STARTING_SANDBOX' || turnStatus === 'RUNNING';
+      const isSandboxTransitioning =
+        currentSandbox?.status === 'creating' ||
+        currentSandbox?.status === 'warm' ||
+        currentSandbox?.status === 'stopping';
+      return isTurnActive || isSandboxTransitioning ? 2_500 : false;
     },
-    [activeChatId, chatDetail?.chat.id, loadChatDetail],
+  });
+
+  const sandbox = sandboxQuery.data ?? chatDetail?.sandbox ?? null;
+
+  const filesQuery = useQuery({
+    queryKey: queryKeys.workspaceFiles(validActiveChatId ?? '__none__'),
+    queryFn: () => apiClient.listWorkspaceFiles(validActiveChatId!),
+    enabled: validActiveChatId !== null && sandbox?.status === 'ready',
+  });
+
+  const files =
+    validActiveChatId !== null && sandbox?.status === 'ready'
+      ? (filesQuery.data ?? EMPTY_FILES)
+      : EMPTY_FILES;
+
+  const fileContentQuery = useQuery({
+    queryKey: queryKeys.workspaceFile(
+      validActiveChatId ?? '__none__',
+      selectedFilePath ?? '__none__',
+    ),
+    queryFn: () =>
+      apiClient.readWorkspaceFile(validActiveChatId!, selectedFilePath!),
+    enabled: validActiveChatId !== null && selectedFilePath !== null,
+  });
+
+  const syncSandboxMeta = useCallback(
+    (chatId: string, next: SandboxDto | null) => {
+      queryClient.setQueryData<ChatDetailDto | undefined>(
+        queryKeys.chatDetail(chatId),
+        (prev) =>
+          prev && !isSameSandboxState(prev.sandbox, next)
+            ? { ...prev, sandbox: next }
+            : prev,
+      );
+      const nextStatus = next?.status ?? null;
+      queryClient.setQueryData<ChatSummaryDto[]>(queryKeys.chats, (prev) => {
+        if (!prev) return prev;
+        let changed = false;
+        const updated = prev.map((c) => {
+          if (c.id === chatId && c.sandboxStatus !== nextStatus) {
+            changed = true;
+            return { ...c, sandboxStatus: nextStatus };
+          }
+          return c;
+        });
+        return changed ? updated : prev;
+      });
+    },
+    [queryClient],
   );
 
-  const handleCreateChat = useCallback(async () => {
-    setCreatingChat(true);
-    setAppError(null);
-    try {
-      const created = await apiClient.createChat({});
-      await refreshChats();
+  // Sync polled sandbox status into the conversation list badge and chat detail cache.
+  useEffect(() => {
+    if (!validActiveChatId || sandboxQuery.data === undefined) return;
+    syncSandboxMeta(validActiveChatId, sandboxQuery.data);
+  }, [sandboxQuery.data, syncSandboxMeta, validActiveChatId]);
+
+  useEffect(() => {
+    return () => {
+      if (filesRefreshTimerRef.current !== null) {
+        window.clearTimeout(filesRefreshTimerRef.current);
+      }
+    };
+  }, []);
+
+  const createChatMutation = useMutation({
+    mutationFn: () =>
+      apiClient.createChat({
+        defaultHarness: DEFAULT_HARNESS,
+        defaultModel: DEFAULT_MODEL,
+      }),
+    onSuccess: (created) => {
+      setDismissedQueryError(false);
+      setActionError(null);
+      queryClient.setQueryData<ChatSummaryDto[]>(queryKeys.chats, (prev) =>
+        prev ? [created, ...prev.filter((c) => c.id !== created.id)] : [created],
+      );
+      queryClient.setQueryData<ChatDetailDto>(queryKeys.chatDetail(created.id), {
+        chat: created,
+        sandbox: null,
+        activeTurn: null,
+        messages: [],
+      });
+      queryClient.setQueryData<SandboxDto | null>(queryKeys.sandbox(created.id), null);
       setActiveChatId(created.id);
       persistActiveChatId(created.id);
       setSelectedFilePath(null);
-      setSelectedFileContent(null);
-      setFiles([]);
-      await loadChatDetail(created.id);
-    } catch (err) {
-      setAppError(
+      void queryClient.invalidateQueries({ queryKey: queryKeys.chats });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.chatDetail(created.id) });
+    },
+    onError: (err) => {
+      setActionError(
         err instanceof Error ? err.message : 'Failed to create conversation',
       );
-    } finally {
-      setCreatingChat(false);
-    }
-  }, [loadChatDetail, refreshChats]);
-
-  const handleRenameChat = useCallback(
-    async (chatId: string, title: string) => {
-      const updated = await apiClient.updateChat(chatId, { title });
-      setChats((prev) => prev.map((c) => (c.id === chatId ? updated : c)));
-      if (chatDetail?.chat.id === chatId) {
-        setChatDetail((prev) => (prev ? { ...prev, chat: updated } : prev));
-      }
     },
-    [chatDetail?.chat.id],
-  );
+  });
 
-  const handleDeleteChat = useCallback(
-    async (chatId: string) => {
+  const renameChatMutation = useMutation({
+    mutationFn: ({ chatId, title }: { chatId: string; title: string }) =>
+      apiClient.updateChat(chatId, { title }),
+    onSuccess: (updated, { chatId }) => {
+      queryClient.setQueryData<ChatSummaryDto[]>(queryKeys.chats, (prev) =>
+        prev ? prev.map((c) => (c.id === chatId ? updated : c)) : prev,
+      );
+      queryClient.setQueryData<ChatDetailDto | undefined>(
+        queryKeys.chatDetail(chatId),
+        (prev) => (prev ? { ...prev, chat: updated } : prev),
+      );
+    },
+  });
+
+  const deleteChatMutation = useMutation({
+    mutationFn: async (chatId: string) => {
       try {
         await apiClient.deleteChat(chatId);
       } catch (err) {
         if (!(err instanceof ApiError && err.status === 404)) {
-          setAppError(
-            err instanceof Error ? err.message : 'Failed to delete conversation',
-          );
-          return;
+          throw err;
         }
       }
-      const updatedList = await refreshChats();
+      return chatId;
+    },
+    onSuccess: (chatId) => {
+      setActionError(null);
+      let nextChats: ChatSummaryDto[] = [];
+      queryClient.setQueryData<ChatSummaryDto[]>(queryKeys.chats, (prev) => {
+        nextChats = (prev ?? []).filter((c) => c.id !== chatId);
+        return nextChats;
+      });
+      queryClient.removeQueries({ queryKey: queryKeys.chatDetail(chatId) });
+      queryClient.removeQueries({ queryKey: queryKeys.sandbox(chatId) });
+      queryClient.removeQueries({ queryKey: queryKeys.workspaceFiles(chatId) });
+
       if (activeChatId === chatId) {
-        const nextId = updatedList[0]?.id ?? null;
+        const nextId = nextChats[0]?.id ?? null;
         setActiveChatId(nextId);
         persistActiveChatId(nextId);
         setSelectedFilePath(null);
-        setSelectedFileContent(null);
-        if (nextId) {
-          await loadChatDetail(nextId);
-        } else {
-          setChatDetail(null);
-          setSandbox(null);
-          setFiles([]);
-        }
+      }
+      void queryClient.invalidateQueries({ queryKey: queryKeys.chats });
+    },
+    onError: (err) => {
+      setActionError(
+        err instanceof Error ? err.message : 'Failed to delete conversation',
+      );
+    },
+  });
+
+  const updateHarnessSettingsMutation = useMutation({
+    mutationFn: ({
+      chatId,
+      harness,
+      model,
+    }: {
+      chatId: string;
+      harness: HarnessId;
+      model: string;
+    }) =>
+      apiClient.updateChat(chatId, {
+        defaultHarness: harness,
+        defaultModel: model,
+      }),
+    onMutate: ({ chatId, harness, model }) => {
+      queryClient.setQueryData<ChatSummaryDto[]>(queryKeys.chats, (prev) =>
+        prev
+          ? prev.map((c) =>
+              c.id === chatId
+                ? { ...c, defaultHarness: harness, defaultModel: model }
+                : c,
+            )
+          : prev,
+      );
+      queryClient.setQueryData<ChatDetailDto | undefined>(
+        queryKeys.chatDetail(chatId),
+        (prev) =>
+          prev
+            ? {
+                ...prev,
+                chat: {
+                  ...prev.chat,
+                  defaultHarness: harness,
+                  defaultModel: model,
+                },
+              }
+            : prev,
+      );
+    },
+    onSuccess: (updated, { chatId }) => {
+      queryClient.setQueryData<ChatSummaryDto[]>(queryKeys.chats, (prev) =>
+        prev ? prev.map((c) => (c.id === chatId ? updated : c)) : prev,
+      );
+      queryClient.setQueryData<ChatDetailDto | undefined>(
+        queryKeys.chatDetail(chatId),
+        (prev) => (prev ? { ...prev, chat: updated } : prev),
+      );
+    },
+  });
+
+  const verifySandboxMutation = useMutation({
+    mutationFn: (chatId: string) => apiClient.getSandboxStatus(chatId),
+    onSuccess: (next, chatId) => {
+      queryClient.setQueryData<SandboxDto | null>(queryKeys.sandbox(chatId), next);
+      syncSandboxMeta(chatId, next);
+      if (next?.status === 'ready') {
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.workspaceFiles(chatId),
+        });
       }
     },
-    [activeChatId, loadChatDetail, refreshChats],
+    onError: (err) => {
+      setActionError(
+        err instanceof Error ? err.message : 'Failed to inspect project workspace',
+      );
+    },
+  });
+
+  const resetSandboxMutation = useMutation({
+    mutationFn: (chatId: string) => apiClient.resetSandbox(chatId),
+    onSuccess: (next, chatId) => {
+      queryClient.setQueryData<SandboxDto | null>(queryKeys.sandbox(chatId), next);
+      syncSandboxMeta(chatId, next);
+      setSelectedFilePath(null);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.chats });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.workspaceFiles(chatId),
+      });
+    },
+    onError: (err) => {
+      setActionError(
+        err instanceof Error ? err.message : 'Failed to restart project workspace',
+      );
+    },
+  });
+
+  const handleSelectChat = useCallback(
+    (chatId: string) => {
+      if (chatId === activeChatId && chatDetail?.chat.id === chatId) return;
+      setActionError(null);
+      setDismissedQueryError(false);
+      setActiveChatId(chatId);
+      persistActiveChatId(chatId);
+      setSelectedFilePath(null);
+    },
+    [activeChatId, chatDetail?.chat.id],
+  );
+
+  const handleCreateChat = useCallback(async () => {
+    await createChatMutation.mutateAsync().catch(() => undefined);
+  }, [createChatMutation]);
+
+  const handleRenameChat = useCallback(
+    async (chatId: string, title: string) => {
+      await renameChatMutation.mutateAsync({ chatId, title });
+    },
+    [renameChatMutation],
+  );
+
+  const handleDeleteChat = useCallback(
+    async (chatId: string) => {
+      await deleteChatMutation.mutateAsync(chatId).catch(() => undefined);
+    },
+    [deleteChatMutation],
   );
 
   const handleSelectFile = useCallback(
-    async (filePath: string) => {
-      if (!activeChatId) return;
-      setSelectedFilePath(filePath);
-      setFileContentLoading(true);
-      setFileContentError(null);
-      try {
-        const content = await apiClient.readWorkspaceFile(activeChatId, filePath);
-        setSelectedFileContent(content);
-      } catch (err) {
-        setFileContentError(
-          err instanceof Error ? err.message : 'Failed to open file',
-        );
-        setSelectedFileContent(null);
-      } finally {
-        setFileContentLoading(false);
+    (filePath: string) => {
+      if (!validActiveChatId) return;
+      if (filePath === selectedFilePath) {
+        void fileContentQuery.refetch();
+        return;
       }
+      setSelectedFilePath(filePath);
     },
-    [activeChatId],
+    [fileContentQuery, selectedFilePath, validActiveChatId],
   );
 
   const handleTurnFinished = useCallback(async () => {
-    if (!activeChatId) return;
-    await Promise.all([refreshChats(), loadChatDetail(activeChatId)]);
-  }, [activeChatId, loadChatDetail, refreshChats]);
+    if (!validActiveChatId) return;
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: queryKeys.chats }),
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.chatDetail(validActiveChatId),
+      }),
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.sandbox(validActiveChatId),
+      }),
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.workspaceFiles(validActiveChatId),
+      }),
+    ]);
+  }, [queryClient, validActiveChatId]);
 
   const handleToolActivity = useCallback(() => {
-    if (!activeChatId) return;
+    if (!validActiveChatId) return;
     if (filesRefreshTimerRef.current !== null) {
       window.clearTimeout(filesRefreshTimerRef.current);
     }
+    const targetChatId = validActiveChatId;
     filesRefreshTimerRef.current = window.setTimeout(() => {
-      void refreshWorkspaceFiles(activeChatId);
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.workspaceFiles(targetChatId),
+      });
     }, 800);
-  }, [activeChatId, refreshWorkspaceFiles]);
+  }, [queryClient, validActiveChatId]);
 
   const handleHarnessSettingsChange = useCallback(
     async (harness: HarnessId, model: string) => {
-      if (!activeChatId) return;
-      setChats((prev) =>
-        prev.map((c) =>
-          c.id === activeChatId
-            ? { ...c, defaultHarness: harness, defaultModel: model }
-            : c,
-        ),
-      );
-      setChatDetail((prev) =>
-        prev && prev.chat.id === activeChatId
-          ? {
-              ...prev,
-              chat: {
-                ...prev.chat,
-                defaultHarness: harness,
-                defaultModel: model,
-              },
-            }
-          : prev,
-      );
-      try {
-        const updated = await apiClient.updateChat(activeChatId, {
-          defaultHarness: harness,
-          defaultModel: model,
-        });
-        setChats((prev) => prev.map((c) => (c.id === activeChatId ? updated : c)));
-        setChatDetail((prev) =>
-          prev && prev.chat.id === activeChatId
-            ? { ...prev, chat: updated }
-            : prev,
-        );
-      } catch {
-        // Explicit harness + model also accompany every turn submission
-      }
+      if (!validActiveChatId) return;
+      await updateHarnessSettingsMutation
+        .mutateAsync({ chatId: validActiveChatId, harness, model })
+        .catch(() => undefined);
     },
-    [activeChatId],
+    [updateHarnessSettingsMutation, validActiveChatId],
   );
 
   const handleVerifySandbox = useCallback(async () => {
-    if (!activeChatId) return;
-    setVerifyingSandbox(true);
-    try {
-      const next = await apiClient.getSandboxStatus(activeChatId);
-      syncSandboxState(activeChatId, next);
-      if (next?.status === 'ready') {
-        await refreshWorkspaceFiles(activeChatId);
-      }
-    } catch (err) {
-      setAppError(
-        err instanceof Error ? err.message : 'Failed to inspect project workspace',
-      );
-    } finally {
-      setVerifyingSandbox(false);
-    }
-  }, [activeChatId, refreshWorkspaceFiles, syncSandboxState]);
+    if (!validActiveChatId) return;
+    await verifySandboxMutation.mutateAsync(validActiveChatId).catch(() => undefined);
+  }, [validActiveChatId, verifySandboxMutation]);
 
   const handleResetSandbox = useCallback(async () => {
-    if (!activeChatId) return;
-    setResettingSandbox(true);
-    try {
-      const next = await apiClient.resetSandbox(activeChatId);
-      syncSandboxState(activeChatId, next);
-      setSelectedFilePath(null);
-      setSelectedFileContent(null);
-      await Promise.all([refreshChats(), refreshWorkspaceFiles(activeChatId)]);
-    } catch (err) {
-      setAppError(
-        err instanceof Error ? err.message : 'Failed to restart project workspace',
-      );
-    } finally {
-      setResettingSandbox(false);
+    if (!validActiveChatId) return;
+    await resetSandboxMutation.mutateAsync(validActiveChatId).catch(() => undefined);
+  }, [resetSandboxMutation, validActiveChatId]);
+
+  const handleRetryQueries = useCallback(() => {
+    setDismissedQueryError(false);
+    setActionError(null);
+    void harnessesQuery.refetch();
+    void chatsQuery.refetch();
+    if (validActiveChatId) {
+      void chatDetailQuery.refetch();
     }
-  }, [activeChatId, refreshChats, refreshWorkspaceFiles, syncSandboxState]);
+  }, [chatDetailQuery, chatsQuery, harnessesQuery, validActiveChatId]);
+
+  const isBootstrapping =
+    (chatsQuery.isPending || (chatsQuery.isError && chatsQuery.isFetching)) &&
+    chats.length === 0;
+  const loadingChat =
+    validActiveChatId !== null && chatDetailQuery.isLoading && !chatDetail;
+  const queryError =
+    chatsQuery.error ?? harnessesQuery.error ?? chatDetailQuery.error ?? null;
+  const showQueryError =
+    queryError !== null &&
+    !dismissedQueryError &&
+    !chatsQuery.isFetching &&
+    !harnessesQuery.isFetching &&
+    !chatDetailQuery.isFetching;
+  const rawQueryError =
+    queryError instanceof Error
+      ? queryError.message
+      : queryError
+        ? 'Failed to connect to assistant service'
+        : null;
+  const appError = actionError ?? (showQueryError ? rawQueryError : null);
 
   const initialUiMessages: UIMessage[] = chatDetail
     ? chatDetail.messages.map((m) => ({
@@ -711,10 +812,11 @@ export function App() {
         >
           <ChatSidebar
             chats={chats}
-            activeChatId={activeChatId}
-            creating={creatingChat}
+            activeChatId={validActiveChatId}
+            creating={createChatMutation.isPending}
+            loading={chatsQuery.isPending && chats.length === 0}
             onSelectChat={(id) => {
-              void handleSelectChat(id);
+              handleSelectChat(id);
             }}
             onCreateChat={() => {
               void handleCreateChat();
@@ -871,17 +973,49 @@ export function App() {
               className="flex items-center justify-between gap-2 border-b border-destructive/25 bg-destructive/10 px-4 py-2 text-xs text-destructive"
             >
               <span>{sanitizeUserError(appError)}</span>
-              <button
-                type="button"
-                onClick={() => setAppError(null)}
-                className="rounded-full px-2 py-0.5 font-medium transition-colors hover:bg-destructive/15"
-              >
-                Dismiss
-              </button>
+              <div className="flex items-center gap-1.5">
+                {showQueryError && (
+                  <button
+                    type="button"
+                    onClick={handleRetryQueries}
+                    className="rounded-full px-2 py-0.5 font-medium transition-colors hover:bg-destructive/15"
+                  >
+                    Retry
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActionError(null);
+                    setDismissedQueryError(true);
+                  }}
+                  className="rounded-full px-2 py-0.5 font-medium transition-colors hover:bg-destructive/15"
+                >
+                  Dismiss
+                </button>
+              </div>
             </div>
           )}
 
-          {loadingChat && !chatDetail ? (
+          {isBootstrapping ? (
+            <div
+              role="status"
+              className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center"
+            >
+              <div
+                className="h-6 w-6 animate-spin rounded-full border-2 border-muted-foreground/30 border-t-primary"
+                aria-hidden="true"
+              />
+              <div className="space-y-1">
+                <p className="text-sm font-medium text-foreground">
+                  Connecting to workspace…
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  Starting assistant service and loading conversations.
+                </p>
+              </div>
+            </div>
+          ) : loadingChat && !chatDetail ? (
             <div className="flex flex-1 items-center justify-center text-sm text-muted-foreground">
               Loading conversation…
             </div>
@@ -912,14 +1046,14 @@ export function App() {
               </div>
               <button
                 type="button"
-                disabled={creatingChat}
+                disabled={createChatMutation.isPending}
                 onClick={() => {
                   void handleCreateChat();
                 }}
                 className="inline-flex h-9 items-center gap-1.5 rounded-full bg-primary px-5 text-xs font-medium text-primary-foreground shadow-xs transition-all hover:opacity-92 disabled:opacity-50"
               >
                 <Plus className="size-4" aria-hidden="true" />
-                <span>{creatingChat ? 'Starting…' : 'New chat'}</span>
+                <span>{createChatMutation.isPending ? 'Starting…' : 'New chat'}</span>
               </button>
             </div>
           )}
@@ -957,28 +1091,48 @@ export function App() {
           )}
         >
           <WorkspacePanel
-            chatId={activeChatId}
+            chatId={validActiveChatId}
             sandbox={sandbox}
             isTurnActive={
               chatDetail?.activeTurn?.status === 'RUNNING' ||
               chatDetail?.activeTurn?.status === 'STARTING_SANDBOX'
             }
             files={files}
-            filesLoading={filesLoading}
-            filesError={filesError}
+            filesLoading={sandbox?.status === 'ready' && filesQuery.isLoading}
+            filesError={
+              sandbox?.status === 'ready' && filesQuery.error
+                ? filesQuery.error instanceof Error
+                  ? filesQuery.error.message
+                  : 'Failed to inspect workspace files'
+                : null
+            }
             selectedFilePath={selectedFilePath}
-            selectedFileContent={selectedFileContent}
-            fileContentLoading={fileContentLoading}
-            fileContentError={fileContentError}
-            verifyingSandbox={verifyingSandbox}
-            recreatingSandbox={resettingSandbox}
+            selectedFileContent={
+              selectedFilePath ? (fileContentQuery.data ?? null) : null
+            }
+            fileContentLoading={
+              selectedFilePath !== null && fileContentQuery.isLoading
+            }
+            fileContentError={
+              selectedFilePath !== null && fileContentQuery.error
+                ? fileContentQuery.error instanceof Error
+                  ? fileContentQuery.error.message
+                  : 'Failed to open file'
+                : null
+            }
+            verifyingSandbox={verifySandboxMutation.isPending}
+            recreatingSandbox={resetSandboxMutation.isPending}
             isResizing={activeDrag !== null}
             resolvedTheme={resolvedTheme}
             onRefreshFiles={() => {
-              if (activeChatId) void refreshWorkspaceFiles(activeChatId);
+              if (validActiveChatId) {
+                void queryClient.invalidateQueries({
+                  queryKey: queryKeys.workspaceFiles(validActiveChatId),
+                });
+              }
             }}
             onSelectFile={(filePath) => {
-              void handleSelectFile(filePath);
+              handleSelectFile(filePath);
             }}
             onVerifySandbox={() => {
               void handleVerifySandbox();
