@@ -49,7 +49,7 @@ describe('Chats & Health HTTP + PostgreSQL integration', () => {
     };
     expect(body.status).toBe('ok');
     expect(body.postgres).toBe(true);
-    expect(body.redis).toBeNull();
+    expect(body.redis).toBe(true);
     expect(typeof body.timestamp).toBe('string');
   });
 
