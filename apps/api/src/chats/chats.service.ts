@@ -34,7 +34,8 @@ import {
   type SandboxRow,
   type TurnRow,
 } from '../database/schema.js';
-import { CHAT_CLEANUP_HOOK, type ChatCleanupHook } from './chats.types.js';
+import { ChatLifecycleService } from './chat-lifecycle.service.js';
+import type { ChatCleanupHook } from './chats.types.js';
 
 const ACTIVE_TURN_STATUSES = new Set<TurnStatus>([
   'STARTING_SANDBOX',
@@ -51,7 +52,7 @@ function roundUsd(amount: number): number {
 export class ChatsService {
   constructor(
     @Inject(DatabaseService) private readonly database: DatabaseService,
-    @Optional() @Inject(CHAT_CLEANUP_HOOK) private readonly cleanupHook?: ChatCleanupHook,
+    @Optional() @Inject(ChatLifecycleService) private readonly cleanupHook?: ChatCleanupHook,
   ) {}
 
   async listChats(): Promise<ChatSummaryDto[]> {

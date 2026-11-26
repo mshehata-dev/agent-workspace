@@ -1,0 +1,588 @@
+import {
+  Inject,
+  Injectable,
+  Logger,
+  NotFoundException,
+  OnModuleDestroy,
+  OnModuleInit,
+  Optional,
+  ServiceUnavailableException,
+} from '@nestjs/common';
+import { posix } from 'node:path';
+import type {
+  SandboxDto,
+  WorkspaceFileContentDto,
+  WorkspaceFileNode,
+} from '@agent-workspace/shared';
+import type { Sandbox } from '@alibaba-group/opensandbox';
+import { eq } from 'drizzle-orm';
+import { ChatLifecycleService } from '../chats/chat-lifecycle.service.js';
+import { env } from '../config/env.js';
+import { DatabaseService } from '../database/database.service.js';
+import { sandboxes, type SandboxRow } from '../database/schema.js';
+import { OpenSandboxHarnessSession } from './opensandbox-harness-session.js';
+import {
+  createOpenSandboxRuntimeClient,
+  SANDBOX_RUNTIME,
+  type SandboxRuntimeClient,
+} from './sandbox-runtime.js';
+import { decodeWorkspaceFileContent, sanitizeWorkspacePath } from './workspace-paths.js';
+
+const BRIDGE_PORT = 4000;
+
+const IGNORED_TREE_DIRS = new Set([
+  'node_modules',
+  '.git',
+  '.next',
+  '.nuxt',
+  'dist',
+  'build',
+  '.vite',
+  '.turbo',
+  '.pnpm-store',
+  '.ai-sdk-harness',
+]);
+
+export interface AcquiredSandbox {
+  record: SandboxRow;
+  session: OpenSandboxHarnessSession;
+}
+
+function createAbortError(reason?: unknown): Error {
+  if (reason instanceof Error) return reason;
+  const err = new Error(typeof reason === 'string' && reason ? reason : 'Operation aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
+function isAbortError(error: unknown): boolean {
+  return error instanceof Error && error.name === 'AbortError';
+}
+
+function raceWithAbort<T>(promise: Promise<T>, abortSignal?: AbortSignal): Promise<T> {
+  if (!abortSignal) return promise;
+  if (abortSignal.aborted) {
+    return Promise.reject(createAbortError(abortSignal.reason));
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(createAbortError(abortSignal.reason));
+    abortSignal.addEventListener('abort', onAbort, { once: true });
+
+    promise.then(
+      (value) => {
+        abortSignal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error) => {
+        abortSignal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+/**
+ * Manages per-chat OpenSandbox container provisioning, reconnection, liveness
+ * detection, workspace file inspection, and concurrency-fenced teardown.
+ */
+@Injectable()
+export class SandboxManager implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(SandboxManager.name);
+  private readonly runtime: SandboxRuntimeClient;
+  private readonly activeSessions = new Map<string, OpenSandboxHarnessSession>();
+  private readonly inFlightAcquires = new Map<string, Promise<AcquiredSandbox>>();
+  private readonly chatEpoch = new Map<string, number>();
+
+  constructor(
+    @Inject(DatabaseService) private readonly database: DatabaseService,
+    @Optional() @Inject(ChatLifecycleService) private readonly chatLifecycle?: ChatLifecycleService,
+    @Optional() @Inject(SANDBOX_RUNTIME) runtime?: SandboxRuntimeClient,
+  ) {
+    this.runtime = runtime ?? createOpenSandboxRuntimeClient();
+  }
+
+  onModuleInit(): void {
+    this.chatLifecycle?.registerBeforeChatDelete(20, (chatId) =>
+      this.destroyByChatId(chatId),
+    );
+  }
+
+  async onModuleDestroy(): Promise<void> {
+    for (const session of this.activeSessions.values()) {
+      await session.underlyingSandbox.close().catch(() => undefined);
+    }
+    this.activeSessions.clear();
+    await this.runtime.close().catch(() => undefined);
+  }
+
+  /**
+   * Acquires a ready OpenSandbox container for a chat, deduplicating concurrent
+   * calls and honoring `abortSignal` immediately without leaking containers.
+   */
+  async acquire(chatId: string, abortSignal?: AbortSignal): Promise<AcquiredSandbox> {
+    if (abortSignal?.aborted) {
+      throw createAbortError(abortSignal.reason);
+    }
+
+    let flight = this.inFlightAcquires.get(chatId);
+    if (!flight) {
+      const epoch = this.getEpoch(chatId);
+      flight = this.acquireInternal(chatId, epoch).finally(() => {
+        if (this.inFlightAcquires.get(chatId) === flight) {
+          this.inFlightAcquires.delete(chatId);
+        }
+      });
+      this.inFlightAcquires.set(chatId, flight);
+      // Prevent unhandled rejection when caller aborts before flight settles.
+      flight.catch(() => undefined);
+    }
+
+    return raceWithAbort(flight, abortSignal);
+  }
+
+  async getStatus(chatId: string): Promise<SandboxDto | null> {
+    const row = await this.getSandboxRow(chatId);
+    if (!row) return null;
+
+    if (row.containerId && (row.status === 'ready' || row.status === 'creating')) {
+      const isAlive = await this.checkLiveHealth(chatId, row.containerId);
+      if (!isAlive) {
+        const updated = await this.upsertSandboxRow(chatId, {
+          status: 'error',
+          errorMessage: 'Sandbox container exited unexpectedly or was removed',
+          agentSessionId: null,
+          harnessResumeState: null,
+        });
+        return this.toDto(updated);
+      }
+    }
+
+    return this.toDto(row);
+  }
+
+  async resetSandbox(chatId: string): Promise<SandboxDto> {
+    await this.destroyByChatId(chatId);
+    const { record } = await this.acquire(chatId);
+    return this.toDto(record);
+  }
+
+  async destroyByChatId(chatId: string): Promise<void> {
+    this.bumpEpoch(chatId);
+
+    const inFlight = this.inFlightAcquires.get(chatId);
+    if (inFlight) {
+      await inFlight.catch(() => undefined);
+    }
+
+    const row = await this.getSandboxRow(chatId);
+    const cached = this.activeSessions.get(chatId);
+
+    if (cached) {
+      await cached.underlyingSandbox.kill().catch(() => undefined);
+      await cached.underlyingSandbox.close().catch(() => undefined);
+      this.activeSessions.delete(chatId);
+    } else if (row?.containerId) {
+      await this.runtime.killSandbox(row.containerId).catch(() => undefined);
+    }
+
+    await this.database.db.delete(sandboxes).where(eq(sandboxes.chatId, chatId));
+  }
+
+  async getSandboxRow(chatId: string): Promise<SandboxRow | null> {
+    const [row] = await this.database.db
+      .select()
+      .from(sandboxes)
+      .where(eq(sandboxes.chatId, chatId))
+      .limit(1);
+    return row ?? null;
+  }
+
+  async updateHarnessSessionState(params: {
+    chatId: string;
+    agentSessionId: string | null;
+    harnessResumeState: Record<string, unknown> | null;
+  }): Promise<void> {
+    await this.upsertSandboxRow(params.chatId, {
+      agentSessionId: params.agentSessionId,
+      harnessResumeState: params.harnessResumeState,
+      lastActiveAt: new Date(),
+    });
+  }
+
+  async touchLastActive(chatId: string): Promise<void> {
+    await this.database.db
+      .update(sandboxes)
+      .set({ lastActiveAt: new Date(), updatedAt: new Date() })
+      .where(eq(sandboxes.chatId, chatId));
+  }
+
+  /**
+   * Terminates any leftover harness bridge daemon processes inside the container
+   * (e.g., after an API crash or cancelled WAITING_FOR_USER turn).
+   */
+  async cleanupOrphanedBridge(chatId: string): Promise<void> {
+    const session = this.activeSessions.get(chatId);
+    if (!session) return;
+    await session
+      .run({
+        command:
+          'pkill -f ".harness-bootstrap/.*/bridge\\.mjs" || true; chmod -R u+rwX "$HOME/.ai-sdk-harness/.harness-bootstrap" 2>/dev/null || true',
+        workingDirectory: env.SANDBOX_WORKSPACE_DIR,
+      })
+      .catch(() => undefined);
+  }
+
+  async release(sandboxId: string): Promise<void> {
+    for (const [chatId, session] of this.activeSessions.entries()) {
+      if (session.id === sandboxId) {
+        await session.underlyingSandbox.close().catch(() => undefined);
+        this.activeSessions.delete(chatId);
+      }
+    }
+  }
+
+  async listFiles(chatId: string): Promise<WorkspaceFileNode[]> {
+    const session = await this.getAliveSessionOrThrow(chatId);
+    const rootDir = env.SANDBOX_WORKSPACE_DIR;
+    const ignored = JSON.stringify(Array.from(IGNORED_TREE_DIRS));
+
+    const script = `
+const fs = require('node:fs');
+const path = require('node:path');
+const root = ${JSON.stringify(rootDir)};
+const ignored = new Set(${ignored});
+function walk(dir, depth) {
+  if (depth > 8) return [];
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const nodes = [];
+  for (const entry of entries) {
+    if (ignored.has(entry.name)) continue;
+    const full = path.posix.join(dir, entry.name);
+    const rel = path.posix.relative(root, full);
+    if (entry.isDirectory()) {
+      nodes.push({
+        name: entry.name,
+        path: rel,
+        type: 'directory',
+        children: walk(full, depth + 1),
+      });
+    } else if (entry.isFile()) {
+      let size = 0;
+      try { size = fs.statSync(full).size; } catch {}
+      nodes.push({ name: entry.name, path: rel, type: 'file', size });
+    }
+  }
+  nodes.sort((a, b) => {
+    if (a.type !== b.type) return a.type === 'directory' ? -1 : 1;
+    return a.name.localeCompare(b.name);
+  });
+  return nodes;
+}
+process.stdout.write(JSON.stringify(walk(root, 0)));
+`.trim();
+
+    const scriptB64 = Buffer.from(script, 'utf8').toString('base64');
+    const result = await session.run({
+      command: `node -e "eval(Buffer.from('${scriptB64}','base64').toString('utf8'))"`,
+      workingDirectory: rootDir,
+    });
+
+    if (result.exitCode !== 0) {
+      throw new ServiceUnavailableException(
+        `Failed to inspect workspace files: ${result.stderr || 'unknown error'}`,
+      );
+    }
+
+    return JSON.parse(result.stdout || '[]') as WorkspaceFileNode[];
+  }
+
+  async readFile(chatId: string, requestedPath: string): Promise<WorkspaceFileContentDto> {
+    const session = await this.getAliveSessionOrThrow(chatId);
+    const rootDir = posix.normalize(env.SANDBOX_WORKSPACE_DIR);
+    const { absolutePath, relativePath } = sanitizeWorkspacePath(rootDir, requestedPath);
+
+    const bytes = await session.readBinaryFile({ path: absolutePath });
+    if (bytes === null) {
+      throw new NotFoundException(`File not found: ${requestedPath}`);
+    }
+
+    return decodeWorkspaceFileContent(relativePath, bytes);
+  }
+
+  async getPreviewTarget(chatId: string): Promise<{
+    targetUrl: string;
+    headers: Record<string, string>;
+    port: number;
+  }> {
+    const row = await this.getSandboxRow(chatId);
+    if (!row || !row.containerId || row.status !== 'ready') {
+      throw new ServiceUnavailableException('Sandbox is not ready yet');
+    }
+
+    const session = await this.getAliveSessionOrThrow(chatId);
+    const port = row.previewPort ?? env.SANDBOX_DEV_PORT;
+    const endpoint = await session.getPortEndpoint({ port, protocol: 'http' });
+
+    return {
+      targetUrl: endpoint.url,
+      headers: { ...(endpoint.headers ?? {}) },
+      port,
+    };
+  }
+
+  private async acquireInternal(chatId: string, epoch: number): Promise<AcquiredSandbox> {
+    const cached = this.activeSessions.get(chatId);
+    if (cached) {
+      const healthy = await cached.underlyingSandbox.isHealthy().catch(() => false);
+      if (healthy) {
+        this.assertEpochUnchanged(chatId, epoch);
+        const record = await this.upsertSandboxRow(chatId, {
+          status: 'ready',
+          errorMessage: null,
+          lastActiveAt: new Date(),
+        });
+        return { record, session: cached };
+      }
+      await cached.underlyingSandbox.close().catch(() => undefined);
+      this.activeSessions.delete(chatId);
+    }
+
+    const existing = await this.getSandboxRow(chatId);
+    if (existing?.containerId && existing.status !== 'stopped' && existing.status !== 'error') {
+      try {
+        const reconnected = await this.runtime.connectSandbox({
+          sandboxId: existing.containerId,
+          readyTimeoutSeconds: 10,
+        });
+        const healthy = await reconnected.isHealthy().catch(() => false);
+        if (healthy) {
+          if (this.getEpoch(chatId) !== epoch) {
+            await reconnected.kill().catch(() => undefined);
+            await reconnected.close().catch(() => undefined);
+            throw createAbortError('Sandbox acquisition fenced by delete or reset');
+          }
+          const session = this.wrapSession(chatId, reconnected);
+          this.activeSessions.set(chatId, session);
+          const record = await this.upsertSandboxRow(chatId, {
+            status: 'ready',
+            errorMessage: null,
+            lastActiveAt: new Date(),
+          });
+          return { record, session };
+        }
+        await reconnected.close().catch(() => undefined);
+      } catch (error) {
+        if (isAbortError(error)) {
+          throw error;
+        }
+        this.logger.warn(
+          `Existing sandbox ${existing.containerId} for chat ${chatId} is unreachable; provisioning replacement (${error instanceof Error ? error.message : String(error)})`,
+        );
+      }
+    }
+
+    this.assertEpochUnchanged(chatId, epoch);
+
+    await this.upsertSandboxRow(chatId, {
+      status: 'creating',
+      errorMessage: null,
+      agentSessionId: null,
+      harnessResumeState: null,
+      previewPort: env.SANDBOX_DEV_PORT,
+    });
+
+    try {
+      const startedAt = Date.now();
+      const sandbox = await this.runtime.createSandbox({
+        image: env.SANDBOX_IMAGE,
+        chatId,
+        readyTimeoutSeconds: 60,
+      });
+
+      if (this.getEpoch(chatId) !== epoch) {
+        this.logger.warn(
+          `Sandbox ${sandbox.id} finished provisioning after delete/reset for chat ${chatId}; killing immediately`,
+        );
+        await sandbox.kill().catch(() => undefined);
+        await sandbox.close().catch(() => undefined);
+        throw createAbortError('Sandbox acquisition fenced by delete or reset');
+      }
+
+      this.logger.log(
+        `Provisioned OpenSandbox ${sandbox.id} for chat ${chatId} in ${Date.now() - startedAt}ms`,
+      );
+
+      const session = this.wrapSession(chatId, sandbox);
+      this.activeSessions.set(chatId, session);
+
+      const record = await this.upsertSandboxRow(chatId, {
+        containerId: sandbox.id,
+        status: 'ready',
+        errorMessage: null,
+        previewPort: env.SANDBOX_DEV_PORT,
+        lastActiveAt: new Date(),
+      });
+
+      return { record, session };
+    } catch (error) {
+      if (this.getEpoch(chatId) === epoch) {
+        const message = error instanceof Error ? error.message : String(error);
+        await this.upsertSandboxRow(chatId, {
+          status: 'error',
+          errorMessage: message,
+        });
+      }
+      throw error;
+    }
+  }
+
+  private async getAliveSessionOrThrow(chatId: string): Promise<OpenSandboxHarnessSession> {
+    const cached = this.activeSessions.get(chatId);
+    if (cached) {
+      const healthy = await cached.underlyingSandbox.isHealthy().catch(() => false);
+      if (healthy) return cached;
+      await cached.underlyingSandbox.close().catch(() => undefined);
+      this.activeSessions.delete(chatId);
+    }
+
+    const row = await this.getSandboxRow(chatId);
+    if (!row?.containerId) {
+      throw new NotFoundException('No sandbox provisioned for this chat yet');
+    }
+
+    try {
+      const reconnected = await this.runtime.connectSandbox({
+        sandboxId: row.containerId,
+        readyTimeoutSeconds: 10,
+      });
+      const healthy = await reconnected.isHealthy().catch(() => false);
+      if (!healthy) {
+        await reconnected.close().catch(() => undefined);
+        throw new Error('Sandbox health check returned false');
+      }
+      const session = this.wrapSession(chatId, reconnected);
+      this.activeSessions.set(chatId, session);
+      return session;
+    } catch (error) {
+      await this.upsertSandboxRow(chatId, {
+        status: 'error',
+        errorMessage:
+          error instanceof Error ? error.message : 'Sandbox container is unreachable',
+        agentSessionId: null,
+        harnessResumeState: null,
+      });
+      throw new ServiceUnavailableException('Sandbox container died or is unreachable');
+    }
+  }
+
+  private async checkLiveHealth(chatId: string, containerId: string): Promise<boolean> {
+    const cached = this.activeSessions.get(chatId);
+    if (cached && cached.id === containerId) {
+      const healthy = await cached.underlyingSandbox.isHealthy().catch(() => false);
+      if (healthy) return true;
+      await cached.underlyingSandbox.close().catch(() => undefined);
+      this.activeSessions.delete(chatId);
+      return false;
+    }
+
+    try {
+      const reconnected = await this.runtime.connectSandbox({
+        sandboxId: containerId,
+        readyTimeoutSeconds: 5,
+      });
+      const healthy = await reconnected.isHealthy().catch(() => false);
+      if (healthy) {
+        this.activeSessions.set(chatId, this.wrapSession(chatId, reconnected));
+        return true;
+      }
+      await reconnected.close().catch(() => undefined);
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  private wrapSession(chatId: string, sandbox: Sandbox): OpenSandboxHarnessSession {
+    return new OpenSandboxHarnessSession({
+      sandbox,
+      defaultWorkingDirectory: env.SANDBOX_WORKSPACE_DIR,
+      ports: [BRIDGE_PORT, env.SANDBOX_DEV_PORT],
+      apiKey: env.OPENSANDBOX_API_KEY || undefined,
+      onStop: async () => {
+        await this.release(sandbox.id);
+      },
+      onDestroy: async () => {
+        await this.destroyByChatId(chatId);
+      },
+    });
+  }
+
+  private getEpoch(chatId: string): number {
+    return this.chatEpoch.get(chatId) ?? 0;
+  }
+
+  private bumpEpoch(chatId: string): number {
+    const next = this.getEpoch(chatId) + 1;
+    this.chatEpoch.set(chatId, next);
+    return next;
+  }
+
+  private assertEpochUnchanged(chatId: string, expectedEpoch: number): void {
+    if (this.getEpoch(chatId) !== expectedEpoch) {
+      throw createAbortError('Sandbox acquisition fenced by delete or reset');
+    }
+  }
+
+  private async upsertSandboxRow(
+    chatId: string,
+    patch: Partial<typeof sandboxes.$inferInsert>,
+  ): Promise<SandboxRow> {
+    const existing = await this.getSandboxRow(chatId);
+    const now = new Date();
+    if (existing) {
+      const [updated] = await this.database.db
+        .update(sandboxes)
+        .set({ ...patch, updatedAt: now })
+        .where(eq(sandboxes.chatId, chatId))
+        .returning();
+      if (!updated) throw new Error(`Failed to update sandbox for chat ${chatId}`);
+      return updated;
+    }
+
+    const [created] = await this.database.db
+      .insert(sandboxes)
+      .values({
+        chatId,
+        status: 'creating',
+        ...patch,
+        createdAt: now,
+        updatedAt: now,
+      })
+      .returning();
+
+    if (!created) throw new Error(`Failed to insert sandbox for chat ${chatId}`);
+    return created;
+  }
+
+  public toDto(row: SandboxRow): SandboxDto {
+    return {
+      id: row.id,
+      chatId: row.chatId,
+      containerId: row.containerId,
+      status: row.status,
+      errorMessage: row.errorMessage,
+      agentSessionId: row.agentSessionId,
+      previewPort: row.previewPort,
+      lastActiveAt: row.lastActiveAt.toISOString(),
+      snapshotKey: row.snapshotKey,
+      createdAt: row.createdAt.toISOString(),
+      updatedAt: row.updatedAt.toISOString(),
+    };
+  }
+}
