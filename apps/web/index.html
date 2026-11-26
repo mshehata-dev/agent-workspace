@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      (() => {
+        try {
+          const pref = localStorage.getItem('color-scheme');
+          const meta = document.querySelector('meta[name="color-scheme"]');
+          const effective =
+            pref === 'dark' || pref === 'light'
+              ? pref
+              : window.matchMedia('(prefers-color-scheme: dark)').matches
+                ? 'dark'
+                : 'light';
+          if (meta) {
+            meta.setAttribute('content', pref === 'dark' || pref === 'light' ? pref : 'light dark');
+          }
+          document.documentElement.classList.toggle('dark', effective === 'dark');
+          document.documentElement.dataset.themePref =
+            pref === 'dark' || pref === 'light' ? pref : 'system';
+        } catch {}
+      })();
+    </script>
+    <title>Agent Workspace</title>
+  </head>
+  <body class="bg-background text-foreground antialiased selection:bg-primary/20 selection:text-foreground">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
