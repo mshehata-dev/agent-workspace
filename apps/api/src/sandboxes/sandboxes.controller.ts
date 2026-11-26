@@ -1,4 +1,5 @@
 import {
+  All,
   BadRequestException,
   Controller,
   Get,
@@ -7,13 +8,17 @@ import {
   ParseUUIDPipe,
   Post,
   Query,
+  Req,
+  Res,
 } from '@nestjs/common';
 import type {
   SandboxDto,
   WorkspaceFileContentDto,
   WorkspaceFileNode,
 } from '@agent-workspace/shared';
+import type { Request, Response } from 'express';
 import { ChatsService } from '../chats/chats.service.js';
+import { PreviewProxyService } from './preview-proxy.service.js';
 import { SandboxManager } from './sandbox-manager.service.js';
 
 @Controller('chats')
@@ -21,6 +26,7 @@ export class SandboxesController {
   constructor(
     @Inject(ChatsService) private readonly chatsService: ChatsService,
     @Inject(SandboxManager) private readonly sandboxManager: SandboxManager,
+    @Inject(PreviewProxyService) private readonly previewProxy: PreviewProxyService,
   ) {}
 
   @Get(':chatId/sandbox')
@@ -60,5 +66,25 @@ export class SandboxesController {
       throw new BadRequestException('Query parameter "path" is required');
     }
     return this.sandboxManager.readFile(chatId, path);
+  }
+
+  @All(':chatId/preview')
+  async proxyPreviewRoot(
+    @Param('chatId', ParseUUIDPipe) chatId: string,
+    @Req() req: Request,
+    @Res() res: Response,
+  ): Promise<void> {
+    await this.chatsService.findChatOrThrow(chatId);
+    await this.previewProxy.handleHttpPreview(req, res, chatId);
+  }
+
+  @All(':chatId/preview/*splat')
+  async proxyPreviewSubpath(
+    @Param('chatId', ParseUUIDPipe) chatId: string,
+    @Req() req: Request,
+    @Res() res: Response,
+  ): Promise<void> {
+    await this.chatsService.findChatOrThrow(chatId);
+    await this.previewProxy.handleHttpPreview(req, res, chatId);
   }
 }
