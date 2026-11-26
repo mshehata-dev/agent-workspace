@@ -1,0 +1,27 @@
+{
+  "name": "agent-workspace",
+  "private": true,
+  "version": "0.1.0",
+  "packageManager": "pnpm@9.1.0",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "docker:up": "docker compose up -d",
+    "docker:down": "docker compose down",
+    "sandbox:build": "docker build -t agent-workspace-sandbox:latest -f docker/sandbox/Dockerfile .",
+    "dev": "concurrently -n api,web -c cyan,green \"pnpm --filter @agent-workspace/api dev\" \"pnpm --filter @agent-workspace/web dev\"",
+    "build": "pnpm -r --if-present build",
+    "typecheck": "pnpm -r --if-present typecheck",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "db:generate": "pnpm --filter @agent-workspace/api db:generate",
+    "db:migrate": "pnpm --filter @agent-workspace/api db:migrate",
+    "db:push": "pnpm --filter @agent-workspace/api db:push"
+  },
+  "devDependencies": {
+    "concurrently": "10.0.7",
+    "typescript": "5.9.3",
+    "vitest": "5.1.2"
+  }
+}
