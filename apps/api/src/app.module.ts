@@ -5,6 +5,7 @@ import { HarnessModule } from './harness/harness.module.js';
 import { HealthController } from './health/health.controller.js';
 import { SandboxesModule } from './sandboxes/sandboxes.module.js';
 import { StreamsModule } from './streams/streams.module.js';
+import { TurnsModule } from './turns/turns.module.js';
 
 @Module({
   imports: [
@@ -13,6 +14,7 @@ import { StreamsModule } from './streams/streams.module.js';
     HarnessModule,
     ChatsModule,
     SandboxesModule,
+    TurnsModule,
   ],
   controllers: [HealthController],
   providers: [],
