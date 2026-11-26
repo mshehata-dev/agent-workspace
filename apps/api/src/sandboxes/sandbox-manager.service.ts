@@ -15,7 +15,7 @@ import type {
   WorkspaceFileNode,
 } from '@agent-workspace/shared';
 import type { Sandbox } from '@alibaba-group/opensandbox';
-import { eq } from 'drizzle-orm';
+import { eq, inArray } from 'drizzle-orm';
 import { ChatLifecycleService } from '../chats/chat-lifecycle.service.js';
 import { env } from '../config/env.js';
 import { DatabaseService } from '../database/database.service.js';
@@ -27,6 +27,18 @@ import {
   type SandboxRuntimeClient,
 } from './sandbox-runtime.js';
 import { decodeWorkspaceFileContent, sanitizeWorkspacePath } from './workspace-paths.js';
+
+export const SANDBOX_POOL_CONFIG = Symbol('SANDBOX_POOL_CONFIG');
+
+export interface SandboxPoolConfig {
+  targetSize: number;
+}
+
+export interface SandboxPoolMetrics {
+  targetSize: number;
+  availableCount: number;
+  replenishingCount: number;
+}
 
 const BRIDGE_PORT = 4000;
 
@@ -83,8 +95,9 @@ function raceWithAbort<T>(promise: Promise<T>, abortSignal?: AbortSignal): Promi
 }
 
 /**
- * Manages per-chat OpenSandbox container provisioning, reconnection, liveness
- * detection, workspace file inspection, and concurrency-fenced teardown.
+ * Manages per-chat OpenSandbox container provisioning, a pre-warmed standby pool
+ * for sub-second acquisition, liveness detection, workspace file inspection,
+ * and concurrency-fenced teardown.
  */
 @Injectable()
 export class SandboxManager implements OnModuleInit, OnModuleDestroy {
@@ -94,21 +107,45 @@ export class SandboxManager implements OnModuleInit, OnModuleDestroy {
   private readonly inFlightAcquires = new Map<string, Promise<AcquiredSandbox>>();
   private readonly chatEpoch = new Map<string, number>();
 
+  private readonly warmPoolTargetSize: number;
+  private readonly warmPool: Sandbox[] = [];
+  private readonly activeWarmReplenishes = new Set<Promise<void>>();
+  private shuttingDown = false;
+
   constructor(
     @Inject(DatabaseService) private readonly database: DatabaseService,
     @Optional() @Inject(ChatLifecycleService) private readonly chatLifecycle?: ChatLifecycleService,
     @Optional() @Inject(SANDBOX_RUNTIME) runtime?: SandboxRuntimeClient,
+    @Optional() @Inject(SANDBOX_POOL_CONFIG) poolConfig?: SandboxPoolConfig,
   ) {
     this.runtime = runtime ?? createOpenSandboxRuntimeClient();
+    this.warmPoolTargetSize =
+      poolConfig?.targetSize ?? (process.env.VITEST ? 0 : env.SANDBOX_WARM_POOL_SIZE);
   }
 
   onModuleInit(): void {
     this.chatLifecycle?.registerBeforeChatDelete(20, (chatId) =>
       this.destroyByChatId(chatId),
     );
+
+    if (this.warmPoolTargetSize > 0) {
+      void this.reapOrAdoptWarmPool().then(() => this.replenishWarmPool());
+    }
   }
 
   async onModuleDestroy(): Promise<void> {
+    this.shuttingDown = true;
+
+    if (this.activeWarmReplenishes.size > 0) {
+      await Promise.allSettled(Array.from(this.activeWarmReplenishes));
+    }
+
+    while (this.warmPool.length > 0) {
+      const warm = this.warmPool.pop()!;
+      await warm.kill().catch(() => undefined);
+      await warm.close().catch(() => undefined);
+    }
+
     for (const session of this.activeSessions.values()) {
       await session.underlyingSandbox.close().catch(() => undefined);
     }
@@ -116,9 +153,17 @@ export class SandboxManager implements OnModuleInit, OnModuleDestroy {
     await this.runtime.close().catch(() => undefined);
   }
 
+  getPoolMetrics(): SandboxPoolMetrics {
+    return {
+      targetSize: this.warmPoolTargetSize,
+      availableCount: this.warmPool.length,
+      replenishingCount: this.activeWarmReplenishes.size,
+    };
+  }
+
   /**
-   * Acquires a ready OpenSandbox container for a chat, deduplicating concurrent
-   * calls and honoring `abortSignal` immediately without leaking containers.
+   * Acquires a ready OpenSandbox container for a chat, claiming from the warm
+   * pool in milliseconds when available and deduplicating concurrent calls.
    */
   async acquire(chatId: string, abortSignal?: AbortSignal): Promise<AcquiredSandbox> {
     if (abortSignal?.aborted) {
@@ -134,7 +179,6 @@ export class SandboxManager implements OnModuleInit, OnModuleDestroy {
         }
       });
       this.inFlightAcquires.set(chatId, flight);
-      // Prevent unhandled rejection when caller aborts before flight settles.
       flight.catch(() => undefined);
     }
 
@@ -217,10 +261,6 @@ export class SandboxManager implements OnModuleInit, OnModuleDestroy {
       .where(eq(sandboxes.chatId, chatId));
   }
 
-  /**
-   * Terminates any leftover harness bridge daemon processes inside the container
-   * (e.g., after an API crash or cancelled WAITING_FOR_USER turn).
-   */
   async cleanupOrphanedBridge(chatId: string): Promise<void> {
     const session = this.activeSessions.get(chatId);
     if (!session) return;
@@ -336,6 +376,111 @@ process.stdout.write(JSON.stringify(walk(root, 0)));
     };
   }
 
+  /**
+   * Triggers background replenishment so the warm pool stays filled to targetSize.
+   * Returned promise resolves once scheduled replenish passes complete (useful in tests).
+   */
+  replenishWarmPool(): Promise<void> {
+    if (this.shuttingDown || this.warmPoolTargetSize <= 0) {
+      return Promise.resolve();
+    }
+
+    const deficit =
+      this.warmPoolTargetSize - this.warmPool.length - this.activeWarmReplenishes.size;
+    if (deficit <= 0) {
+      return Promise.resolve();
+    }
+
+    const tasks: Array<Promise<void>> = [];
+    for (let i = 0; i < deficit; i++) {
+      const task = this.provisionOneWarmSandbox().finally(() => {
+        this.activeWarmReplenishes.delete(task);
+      });
+      this.activeWarmReplenishes.add(task);
+      tasks.push(task);
+    }
+
+    return Promise.all(tasks).then(() => undefined);
+  }
+
+  private async provisionOneWarmSandbox(): Promise<void> {
+    try {
+      const startedAt = Date.now();
+      const sandbox = await this.runtime.createSandbox({
+        image: env.SANDBOX_IMAGE,
+        metadata: { role: 'warm-pool' },
+        readyTimeoutSeconds: 60,
+      });
+
+      if (this.shuttingDown || this.warmPool.length >= this.warmPoolTargetSize) {
+        await sandbox.kill().catch(() => undefined);
+        await sandbox.close().catch(() => undefined);
+        return;
+      }
+
+      this.warmPool.push(sandbox);
+      this.logger.log(
+        `Warmed standby OpenSandbox ${sandbox.id} in ${Date.now() - startedAt}ms (pool=${this.warmPool.length}/${this.warmPoolTargetSize})`,
+      );
+    } catch (error) {
+      this.logger.warn(
+        `Failed to warm standby sandbox: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  private async reapOrAdoptWarmPool(): Promise<void> {
+    if (!this.runtime.listSandboxIdsByMetadata) return;
+    try {
+      const warmIds = await this.runtime.listSandboxIdsByMetadata({ role: 'warm-pool' });
+      if (warmIds.length === 0) return;
+
+      const claimedRows = await this.database.db
+        .select({ containerId: sandboxes.containerId })
+        .from(sandboxes)
+        .where(inArray(sandboxes.containerId, warmIds));
+      const claimedSet = new Set(claimedRows.map((r) => r.containerId).filter(Boolean));
+
+      for (const sandboxId of warmIds) {
+        if (claimedSet.has(sandboxId)) continue;
+        if (this.warmPool.length < this.warmPoolTargetSize && !this.shuttingDown) {
+          try {
+            const sbx = await this.runtime.connectSandbox({
+              sandboxId,
+              readyTimeoutSeconds: 5,
+            });
+            if (await sbx.isHealthy().catch(() => false)) {
+              this.warmPool.push(sbx);
+              this.logger.log(`Adopted existing healthy warm sandbox ${sandboxId}`);
+              continue;
+            }
+            await sbx.close().catch(() => undefined);
+          } catch {
+            // Fall through to reap
+          }
+        }
+        await this.runtime.killSandbox(sandboxId).catch(() => undefined);
+      }
+    } catch (error) {
+      this.logger.debug(
+        `Warm pool startup reconciliation skipped: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  private async claimHealthyWarmSandbox(): Promise<Sandbox | null> {
+    while (this.warmPool.length > 0) {
+      const candidate = this.warmPool.shift()!;
+      const healthy = await candidate.isHealthy().catch(() => false);
+      if (healthy) {
+        return candidate;
+      }
+      await candidate.kill().catch(() => undefined);
+      await candidate.close().catch(() => undefined);
+    }
+    return null;
+  }
+
   private async acquireInternal(chatId: string, epoch: number): Promise<AcquiredSandbox> {
     const cached = this.activeSessions.get(chatId);
     if (cached) {
@@ -389,6 +534,34 @@ process.stdout.write(JSON.stringify(walk(root, 0)));
 
     this.assertEpochUnchanged(chatId, epoch);
 
+    const startedAt = Date.now();
+    const warmCandidate = await this.claimHealthyWarmSandbox();
+    if (warmCandidate) {
+      if (this.getEpoch(chatId) !== epoch) {
+        await warmCandidate.kill().catch(() => undefined);
+        await warmCandidate.close().catch(() => undefined);
+        throw createAbortError('Sandbox acquisition fenced by delete or reset');
+      }
+
+      const session = this.wrapSession(chatId, warmCandidate);
+      this.activeSessions.set(chatId, session);
+      const record = await this.upsertSandboxRow(chatId, {
+        containerId: warmCandidate.id,
+        status: 'ready',
+        errorMessage: null,
+        agentSessionId: null,
+        harnessResumeState: null,
+        previewPort: env.SANDBOX_DEV_PORT,
+        lastActiveAt: new Date(),
+      });
+
+      this.logger.log(
+        `Claimed warm OpenSandbox ${warmCandidate.id} for chat ${chatId} in ${Date.now() - startedAt}ms`,
+      );
+      void this.replenishWarmPool();
+      return { record, session };
+    }
+
     await this.upsertSandboxRow(chatId, {
       status: 'creating',
       errorMessage: null,
@@ -398,10 +571,9 @@ process.stdout.write(JSON.stringify(walk(root, 0)));
     });
 
     try {
-      const startedAt = Date.now();
       const sandbox = await this.runtime.createSandbox({
         image: env.SANDBOX_IMAGE,
-        chatId,
+        metadata: { chatId },
         readyTimeoutSeconds: 60,
       });
 
@@ -415,7 +587,7 @@ process.stdout.write(JSON.stringify(walk(root, 0)));
       }
 
       this.logger.log(
-        `Provisioned OpenSandbox ${sandbox.id} for chat ${chatId} in ${Date.now() - startedAt}ms`,
+        `Provisioned cold OpenSandbox ${sandbox.id} for chat ${chatId} in ${Date.now() - startedAt}ms`,
       );
 
       const session = this.wrapSession(chatId, sandbox);
@@ -429,6 +601,7 @@ process.stdout.write(JSON.stringify(walk(root, 0)));
         lastActiveAt: new Date(),
       });
 
+      void this.replenishWarmPool();
       return { record, session };
     } catch (error) {
       if (this.getEpoch(chatId) === epoch) {

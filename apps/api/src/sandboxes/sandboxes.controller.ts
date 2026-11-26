@@ -88,3 +88,15 @@ export class SandboxesController {
     await this.previewProxy.handleHttpPreview(req, res, chatId);
   }
 }
+
+@Controller('sandboxes')
+export class SandboxPoolController {
+  constructor(
+    @Inject(SandboxManager) private readonly sandboxManager: SandboxManager,
+  ) {}
+
+  @Get('pool')
+  getPoolStatus() {
+    return this.sandboxManager.getPoolMetrics();
+  }
+}

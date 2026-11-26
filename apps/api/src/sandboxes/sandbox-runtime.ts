@@ -11,7 +11,7 @@ export const SANDBOX_RUNTIME = Symbol('SANDBOX_RUNTIME');
 export interface SandboxRuntimeClient {
   createSandbox(params: {
     image: string;
-    chatId: string;
+    metadata: Record<string, string>;
     readyTimeoutSeconds: number;
   }): Promise<Sandbox>;
   connectSandbox(params: {
@@ -19,6 +19,7 @@ export interface SandboxRuntimeClient {
     readyTimeoutSeconds: number;
   }): Promise<Sandbox>;
   killSandbox(sandboxId: string): Promise<void>;
+  listSandboxIdsByMetadata?(metadata: Record<string, string>): Promise<string[]>;
   close(): Promise<void>;
 }
 
@@ -42,7 +43,7 @@ export function createOpenSandboxRuntimeClient(): SandboxRuntimeClient {
         connectionConfig,
         image: params.image,
         timeoutSeconds: null,
-        metadata: { chatId: params.chatId },
+        metadata: params.metadata,
         readyTimeoutSeconds: params.readyTimeoutSeconds,
       }),
     connectSandbox: (params) =>
@@ -52,6 +53,14 @@ export function createOpenSandboxRuntimeClient(): SandboxRuntimeClient {
         readyTimeoutSeconds: params.readyTimeoutSeconds,
       }),
     killSandbox: (sandboxId) => clientManager.killSandbox(sandboxId),
+    listSandboxIdsByMetadata: async (metadata) => {
+      const response = await clientManager.listSandboxInfos({
+        states: ['RUNNING'],
+        metadata,
+        pageSize: 20,
+      });
+      return response.items.map((item) => item.id);
+    },
     close: async () => {
       await clientManager.close().catch(() => undefined);
       await connectionConfig.closeTransport().catch(() => undefined);

@@ -40,6 +40,7 @@ describe('ZodValidationPipe & env config', () => {
     const defaults = parseEnv({});
     expect(defaults.PORT).toBe(3005);
     expect(defaults.SANDBOX_DEV_PORT).toBe(8080);
+    expect(defaults.SANDBOX_WARM_POOL_SIZE).toBe(1);
     expect(defaults.SANDBOX_IDLE_TIMEOUT_SECONDS).toBe(900);
 
     const custom = parseEnv({ PORT: '4010', SANDBOX_DEV_PORT: '3000' });

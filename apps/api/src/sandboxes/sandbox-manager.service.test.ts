@@ -240,4 +240,108 @@ describe('SandboxManager lifecycle, concurrency, and crash detection', () => {
   it('exports runtime provider token constant', () => {
     expect(typeof SANDBOX_RUNTIME).toBe('symbol');
   });
+
+  it('claims healthy standby containers from the warm pool and replenishes asynchronously', async () => {
+    const createChatRes = await fetch(`${baseUrl}/chats`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'Warm Pool Claim Test' }),
+    });
+    const chat = (await createChatRes.json()) as ChatSummaryDto;
+    createdChatIds.add(chat.id);
+
+    const warm1 = createFakeSandbox('sbx-warm-1', true);
+    const warm2 = createFakeSandbox('sbx-warm-2', true);
+    let seq = 0;
+
+    const runtime: SandboxRuntimeClient = {
+      createSandbox: vi.fn().mockImplementation(async () => {
+        seq += 1;
+        return seq === 1 ? warm1.sandbox : warm2.sandbox;
+      }),
+      connectSandbox: vi.fn(),
+      killSandbox: vi.fn().mockResolvedValue(undefined),
+      close: vi.fn().mockResolvedValue(undefined),
+    };
+
+    const manager = new SandboxManager(
+      database,
+      new ChatLifecycleService(),
+      runtime,
+      { targetSize: 1 },
+    );
+
+    await manager.replenishWarmPool();
+    expect(manager.getPoolMetrics()).toEqual({
+      targetSize: 1,
+      availableCount: 1,
+      replenishingCount: 0,
+    });
+    expect(runtime.createSandbox).toHaveBeenCalledTimes(1);
+
+    // Acquiring must claim warm1 immediately without blocking on createSandbox
+    const acquired = await manager.acquire(chat.id);
+    expect(acquired.record.containerId).toBe('sbx-warm-1');
+    expect(acquired.record.status).toBe('ready');
+
+    // Wait briefly for background replenish to provision warm2
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(runtime.createSandbox).toHaveBeenCalledTimes(2);
+    expect(manager.getPoolMetrics().availableCount).toBe(1);
+
+    // Shutdown cleanly kills unclaimed warm2 standby container
+    await manager.onModuleDestroy();
+    expect(warm2.kill).toHaveBeenCalledTimes(1);
+    expect(warm2.close).toHaveBeenCalledTimes(1);
+    expect(manager.getPoolMetrics().availableCount).toBe(0);
+  });
+
+  it('discards unhealthy warm containers and falls back cleanly to cold creation', async () => {
+    const createChatRes = await fetch(`${baseUrl}/chats`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'Warm Pool Fallback Test' }),
+    });
+    const chat = (await createChatRes.json()) as ChatSummaryDto;
+    createdChatIds.add(chat.id);
+
+    const deadWarm = createFakeSandbox('sbx-warm-dead', false);
+    const freshCold = createFakeSandbox('sbx-cold-replacement', true);
+    let seq = 0;
+
+    const runtime: SandboxRuntimeClient = {
+      createSandbox: vi.fn().mockImplementation(async () => {
+        seq += 1;
+        return seq === 1 ? deadWarm.sandbox : freshCold.sandbox;
+      }),
+      connectSandbox: vi.fn(),
+      killSandbox: vi.fn().mockResolvedValue(undefined),
+      close: vi.fn().mockResolvedValue(undefined),
+    };
+
+    const manager = new SandboxManager(
+      database,
+      new ChatLifecycleService(),
+      runtime,
+      { targetSize: 1 },
+    );
+
+    await manager.replenishWarmPool();
+    const acquired = await manager.acquire(chat.id);
+
+    expect(deadWarm.kill).toHaveBeenCalledTimes(1);
+    expect(acquired.record.containerId).toBe('sbx-cold-replacement');
+
+    await manager.onModuleDestroy();
+  });
+
+  it('exposes warm pool metrics at GET /api/sandboxes/pool', async () => {
+    const poolRes = await fetch(`${baseUrl}/sandboxes/pool`);
+    expect(poolRes.status).toBe(200);
+    expect(await poolRes.json()).toEqual({
+      targetSize: 0,
+      availableCount: 0,
+      replenishingCount: 0,
+    });
+  });
 });

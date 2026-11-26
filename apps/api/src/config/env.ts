@@ -17,6 +17,7 @@ export const EnvSchema = z.object({
   SANDBOX_IMAGE: z.string().min(1).default('agent-workspace-sandbox:latest'),
   SANDBOX_WORKSPACE_DIR: z.string().min(1).default('/workspace'),
   SANDBOX_DEV_PORT: z.coerce.number().int().positive().default(8080),
+  SANDBOX_WARM_POOL_SIZE: z.coerce.number().int().min(0).max(5).default(1),
   SANDBOX_IDLE_TIMEOUT_SECONDS: z.coerce.number().int().positive().default(900),
   ANTHROPIC_API_KEY: z.string().optional().default(''),
 });

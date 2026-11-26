@@ -30,9 +30,20 @@ services:
       timeout: 5s
       retries: 10
 
+  sandbox-image:
+    build:
+      context: .
+      dockerfile: docker/sandbox/Dockerfile
+    image: agent-workspace-sandbox:latest
+    command: ['true']
+    restart: 'no'
+
   opensandbox:
     image: opensandbox/server:release-1.2.1
     restart: unless-stopped
+    depends_on:
+      sandbox-image:
+        condition: service_completed_successfully
     extra_hosts:
       - 'host.docker.internal:host-gateway'
     ports:
