@@ -196,7 +196,7 @@ describe('SandboxManager lifecycle, concurrency, and crash detection', () => {
     manager.onModuleInit();
 
     const acquirePromise = manager.acquire(chat.id);
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await vi.waitFor(() => expect(resolveLateCreate).toBeTypeOf('function'));
 
     // Start chat deletion while Sandbox.create is still blocked
     const destroyPromise = lifecycle.beforeChatDelete(chat.id);

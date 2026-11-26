@@ -27,7 +27,7 @@ export const chats = pgTable(
       .$type<HarnessId>()
       .notNull()
       .default('claude-code'),
-    defaultModel: text('default_model').notNull().default('claude-sonnet-5-5'),
+    defaultModel: text('default_model').notNull().default('claude-haiku-5-5'),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
   },

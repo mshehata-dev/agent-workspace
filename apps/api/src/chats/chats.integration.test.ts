@@ -68,7 +68,7 @@ describe('Chats & Health HTTP + PostgreSQL integration', () => {
 
     expect(created.title).toBe('Integration Chat');
     expect(created.defaultHarness).toBe('opencode');
-    expect(created.defaultModel).toBe('anthropic/claude-sonnet-5-5');
+    expect(created.defaultModel).toBe('anthropic/claude-haiku-5-5');
     expect(created.totalCostUsd).toBe(0);
 
     const listRes = await fetch(`${baseUrl}/chats`);
@@ -88,7 +88,7 @@ describe('Chats & Health HTTP + PostgreSQL integration', () => {
     const updated = (await patchRes.json()) as ChatSummaryDto;
     expect(updated.title).toBe('Renamed Chat');
     expect(updated.defaultHarness).toBe('claude-code');
-    expect(updated.defaultModel).toBe('claude-sonnet-5-5');
+    expect(updated.defaultModel).toBe('claude-haiku-5-5');
 
     const invalidModelRes = await fetch(`${baseUrl}/chats/${created.id}`, {
       method: 'PATCH',

@@ -65,15 +65,41 @@ interface ActiveTurnExecution {
 }
 
 const RUNNING_STATUSES: TurnStatus[] = ['STARTING_SANDBOX', 'RUNNING'];
-const STOP_LOCK_WAIT_MS = 2_500;
-const STOPPED_USAGE_WAIT_MS = 200;
-const STOPPED_SESSION_WAIT_MS = 1_000;
+const STOP_LOCK_WAIT_MS = 500;
+const STOPPED_USAGE_WAIT_MS = 100;
+const STOPPED_SESSION_WAIT_MS = 350;
 
 function raceWithTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | null> {
   return Promise.race([
     promise.catch(() => null),
     new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs)),
   ]);
+}
+
+function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    promise.catch(() => undefined);
+    return Promise.reject(new DOMException('Stopped by user', 'AbortError'));
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      promise.catch(() => undefined);
+      reject(new DOMException('Stopped by user', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
 }
 
 /**
@@ -382,12 +408,10 @@ export class TurnsService implements OnModuleInit, OnModuleDestroy {
       if (this.activeTurnsByChat.get(chatId) === active) {
         const latest = await this.getLatestTurn(chatId);
         if (latest && latest.id === active.turnId && latest.endedAt === null) {
-          await this.finalizeLatestAssistantDanglingTools(
+          await this.persistStoppedOutcome({
             chatId,
-            active.turnId,
-            'Stopped by user',
-          ).catch(() => undefined);
-          await this.finalizeStoppedTurn(latest).catch(() => undefined);
+            turn: latest,
+          }).catch(() => undefined);
         }
         // Fence after finalizing so late background stream shutdown cannot overwrite a follow-up turn.
         this.fencedTurnIds.add(active.turnId);
@@ -407,26 +431,12 @@ export class TurnsService implements OnModuleInit, OnModuleDestroy {
     ) {
       if (latest.status === 'WAITING_FOR_USER') {
         await this.sandboxManager.cleanupOrphanedBridge(chatId);
-        await this.finalizeLatestAssistantDanglingTools(chatId, latest.id, 'Stopped by user');
       }
 
-      const now = new Date();
-      const totalPausedMs =
-        latest.status === 'WAITING_FOR_USER'
-          ? computeResumedPauseDurationMs(latest, now)
-          : latest.pausedDurationMs;
-
-      await this.database.db
-        .update(turns)
-        .set({
-          status: 'STOPPED',
-          activeStreamId: null,
-          pendingQuestionJson: null,
-          pausedAt: null,
-          pausedDurationMs: totalPausedMs,
-          endedAt: now,
-        })
-        .where(eq(turns.id, latest.id));
+      await this.persistStoppedOutcome({
+        chatId,
+        turn: latest,
+      });
 
       return { stopped: true, turnId: latest.id };
     }
@@ -567,7 +577,11 @@ export class TurnsService implements OnModuleInit, OnModuleDestroy {
             );
 
           if (execution.abortController.signal.aborted || execution.stopRequested) {
-            await this.finalizeStoppedTurn(turn);
+            await this.persistStoppedOutcome({
+              chatId: execution.chatId,
+              turn,
+              messageId: assistantMessageId,
+            });
             return;
           }
 
@@ -581,6 +595,14 @@ export class TurnsService implements OnModuleInit, OnModuleDestroy {
 
           if (!hasLiveBridgeAttach) {
             await this.sandboxManager.cleanupOrphanedBridge(execution.chatId);
+            if (execution.abortController.signal.aborted || execution.stopRequested) {
+              await this.persistStoppedOutcome({
+                chatId: execution.chatId,
+                turn,
+                messageId: assistantMessageId,
+              });
+              return;
+            }
           }
 
           if (!this.isTurnFenced(turn.id)) {
@@ -591,21 +613,28 @@ export class TurnsService implements OnModuleInit, OnModuleDestroy {
           }
 
           const agent = this.harnessService.createAgent({ harnessId, model });
-          agentSession = await this.harnessService.createOrResumeSession({
-            agent,
-            harnessId,
-            sandboxSession,
-            existingSessionId: record.agentSessionId,
-            resumeState: record.harnessResumeState,
-            abortSignal: execution.abortController.signal,
-          });
+          agentSession = await raceWithAbort(
+            this.harnessService.createOrResumeSession({
+              agent,
+              harnessId,
+              sandboxSession,
+              existingSessionId: record.agentSessionId,
+              resumeState: record.harnessResumeState,
+              abortSignal: execution.abortController.signal,
+            }),
+            execution.abortController.signal,
+          );
 
           execution.agent = agent;
           execution.session = agentSession;
 
           if (execution.abortController.signal.aborted || execution.stopRequested) {
             await raceWithTimeout(agentSession.stop(), STOPPED_SESSION_WAIT_MS);
-            await this.finalizeStoppedTurn(turn);
+            await this.persistStoppedOutcome({
+              chatId: execution.chatId,
+              turn,
+              messageId: assistantMessageId,
+            });
             return;
           }
 
@@ -614,24 +643,34 @@ export class TurnsService implements OnModuleInit, OnModuleDestroy {
               ? buildPriorContextSummary(priorDbMessages, userMessage.id)
               : undefined;
 
-          const promptMessage = await prepareHarnessUserPrompt({
-            parts: (userMessage.parts ?? []) as unknown[],
-            sandboxSession,
-            workspaceDir: env.SANDBOX_WORKSPACE_DIR,
-            priorContextPrefix,
-          });
+          const promptMessage = await raceWithAbort(
+            prepareHarnessUserPrompt({
+              parts: (userMessage.parts ?? []) as unknown[],
+              sandboxSession,
+              workspaceDir: env.SANDBOX_WORKSPACE_DIR,
+              priorContextPrefix,
+            }),
+            execution.abortController.signal,
+          );
 
           if (execution.abortController.signal.aborted || execution.stopRequested) {
             await raceWithTimeout(agentSession.stop(), STOPPED_SESSION_WAIT_MS);
-            await this.finalizeStoppedTurn(turn);
+            await this.persistStoppedOutcome({
+              chatId: execution.chatId,
+              turn,
+              messageId: assistantMessageId,
+            });
             return;
           }
 
-          const result = await agent.stream({
-            session: agentSession,
-            prompt: [promptMessage],
-            abortSignal: execution.abortController.signal,
-          });
+          const result = await raceWithAbort(
+            agent.stream({
+              session: agentSession,
+              prompt: [promptMessage],
+              abortSignal: execution.abortController.signal,
+            }),
+            execution.abortController.signal,
+          );
           void Promise.resolve(result.totalUsage).catch(() => undefined);
 
           const uiStream = toUIMessageStream({
@@ -675,7 +714,12 @@ export class TurnsService implements OnModuleInit, OnModuleDestroy {
             await raceWithTimeout(agentSession.stop(), STOPPED_SESSION_WAIT_MS);
           }
           if (execution.stopRequested || execution.abortController.signal.aborted) {
-            await this.finalizeStoppedTurn(turn);
+            void this.sandboxManager.cleanupOrphanedBridge(execution.chatId).catch(() => undefined);
+            await this.persistStoppedOutcome({
+              chatId: execution.chatId,
+              turn,
+              messageId: assistantMessageId,
+            });
             return;
           }
           const msg = formatTurnErrorMessage(error, 'Agent execution failed');
@@ -724,14 +768,17 @@ export class TurnsService implements OnModuleInit, OnModuleDestroy {
             harnessId: turn.harness,
             model: turn.model,
           });
-          agentSession = await this.harnessService.createOrResumeSession({
-            agent,
-            harnessId: turn.harness,
-            sandboxSession,
-            existingSessionId: record.agentSessionId,
-            continueFrom: record.harnessResumeState,
-            abortSignal: execution.abortController.signal,
-          });
+          agentSession = await raceWithAbort(
+            this.harnessService.createOrResumeSession({
+              agent,
+              harnessId: turn.harness,
+              sandboxSession,
+              existingSessionId: record.agentSessionId,
+              continueFrom: record.harnessResumeState,
+              abortSignal: execution.abortController.signal,
+            }),
+            execution.abortController.signal,
+          );
 
           execution.agent = agent;
           execution.session = agentSession;
@@ -746,11 +793,14 @@ export class TurnsService implements OnModuleInit, OnModuleDestroy {
             },
           };
 
-          const result = await agent.continueStream({
-            session: agentSession,
-            toolResultContinuations: [continuationPart],
-            abortSignal: execution.abortController.signal,
-          });
+          const result = await raceWithAbort(
+            agent.continueStream({
+              session: agentSession,
+              toolResultContinuations: [continuationPart],
+              abortSignal: execution.abortController.signal,
+            }),
+            execution.abortController.signal,
+          );
           void Promise.resolve(result.totalUsage).catch(() => undefined);
 
           const existingAssistantId =
@@ -797,7 +847,11 @@ export class TurnsService implements OnModuleInit, OnModuleDestroy {
             await raceWithTimeout(agentSession.stop(), STOPPED_SESSION_WAIT_MS);
           }
           if (execution.stopRequested || execution.abortController.signal.aborted) {
-            await this.finalizeStoppedTurn(turn);
+            void this.sandboxManager.cleanupOrphanedBridge(execution.chatId).catch(() => undefined);
+            await this.persistStoppedOutcome({
+              chatId: execution.chatId,
+              turn,
+            });
             return;
           }
           const msg = formatTurnErrorMessage(error, 'Continuation execution failed');
@@ -966,28 +1020,33 @@ export class TurnsService implements OnModuleInit, OnModuleDestroy {
           )
         : ((responseMessage.parts ?? []) as unknown[]);
 
-    if (!isStopped || finalizedParts.length > 0) {
-      await this.persistAssistantMessage(
-        execution.chatId,
-        turn.id,
-        {
-          ...responseMessage,
-          parts: finalizedParts as UIMessage['parts'],
-        },
-        {
-          turnId: turn.id,
-          harness: turn.harness,
-          model: turn.model,
-          ...(activeDurationMs != null ? { activeDurationMs } : {}),
-          ...(totalUsage ? { usage: totalUsage } : {}),
-        },
-      );
-    }
-
     if (isStopped) {
-      await this.finalizeStoppedTurn(turn, totalUsage, endedAt);
+      await this.persistStoppedOutcome({
+        chatId: execution.chatId,
+        turn,
+        messageId: responseMessage.id || undefined,
+        parts: finalizedParts,
+        usage: totalUsage,
+        endedAt,
+      });
       return;
     }
+
+    await this.persistAssistantMessage(
+      execution.chatId,
+      turn.id,
+      {
+        ...responseMessage,
+        parts: finalizedParts as UIMessage['parts'],
+      },
+      {
+        turnId: turn.id,
+        harness: turn.harness,
+        model: turn.model,
+        ...(activeDurationMs != null ? { activeDurationMs } : {}),
+        ...(totalUsage ? { usage: totalUsage } : {}),
+      },
+    );
 
     if (isFailed) {
       const errMsg = formatTurnErrorMessage(outcome?.error, 'Agent stream failed');
@@ -1054,6 +1113,57 @@ export class TurnsService implements OnModuleInit, OnModuleDestroy {
       parts: cleanedParts,
       metadata: assistantMsg.metadataJson,
     });
+  }
+
+  private async persistStoppedOutcome(params: {
+    chatId: string;
+    turn: Pick<TurnRow, 'id' | 'harness' | 'model' | 'startedAt' | 'pausedAt' | 'pausedDurationMs'>;
+    messageId?: string;
+    parts?: unknown[];
+    usage?: TurnUsage | null;
+    endedAt?: Date;
+  }): Promise<void> {
+    if (this.isTurnFenced(params.turn.id)) return;
+    const endedAt = params.endedAt ?? new Date();
+    const activeDurationMs = computeActiveDurationMs({
+      startedAt: params.turn.startedAt,
+      endedAt,
+      pausedDurationMs: params.turn.pausedDurationMs,
+    });
+
+    const [existingMsg] = await this.database.db
+      .select()
+      .from(messages)
+      .where(eq(messages.turnId, params.turn.id))
+      .orderBy(desc(messages.createdAt))
+      .limit(1);
+
+    const existingAssistant =
+      existingMsg && existingMsg.role === 'assistant' ? existingMsg : null;
+
+    const rawParts = params.parts ?? existingAssistant?.partsJson ?? [];
+    const cleanedParts = finalizeDanglingToolParts(rawParts, 'Stopped by user');
+    const targetMessageId =
+      existingAssistant?.id ?? params.messageId ?? crypto.randomUUID();
+
+    await this.chatsService.upsertMessage({
+      id: targetMessageId,
+      chatId: params.chatId,
+      turnId: params.turn.id,
+      role: 'assistant',
+      parts: cleanedParts,
+      metadata: {
+        ...(existingAssistant?.metadataJson ?? {}),
+        turnId: params.turn.id,
+        harness: params.turn.harness,
+        model: params.turn.model,
+        stopped: true,
+        ...(activeDurationMs != null ? { activeDurationMs } : {}),
+        ...(params.usage ? { usage: params.usage } : {}),
+      },
+    });
+
+    await this.finalizeStoppedTurn(params.turn, params.usage, endedAt);
   }
 
   private async finalizeStoppedTurn(

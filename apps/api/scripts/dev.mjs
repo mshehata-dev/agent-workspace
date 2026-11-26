@@ -1,9 +1,11 @@
 import { spawn } from 'node:child_process';
+import { existsSync, watch } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const currentDir = dirname(fileURLToPath(import.meta.url));
 const apiRoot = resolve(currentDir, '..');
+const sharedDistDir = resolve(apiRoot, '../../packages/shared/dist');
 const tscBin = resolve(apiRoot, 'node_modules/.bin/tsc');
 
 let serverChild = null;
@@ -70,6 +72,17 @@ const tscChild = spawn(
   },
 );
 
+let sharedRestartTimer = null;
+const sharedWatcher = existsSync(sharedDistDir)
+  ? watch(sharedDistDir, { persistent: false }, (_eventType, filename) => {
+      if (!filename || !String(filename).endsWith('.js')) return;
+      if (sharedRestartTimer) clearTimeout(sharedRestartTimer);
+      sharedRestartTimer = setTimeout(() => {
+        void restartServer();
+      }, 250);
+    })
+  : null;
+
 tscChild.stdout.on('data', (chunk) => {
   const text = chunk.toString();
   process.stdout.write(text);
@@ -85,6 +98,8 @@ tscChild.stderr.on('data', (chunk) => {
 async function shutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
+  if (sharedRestartTimer) clearTimeout(sharedRestartTimer);
+  sharedWatcher?.close();
   await stopServer();
   if (tscChild.exitCode === null) {
     tscChild.kill(signal);

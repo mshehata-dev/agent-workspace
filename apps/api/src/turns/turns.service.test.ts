@@ -174,12 +174,12 @@ describe('TurnsController & TurnsService E2E state machine (Postgres + Redis)', 
 
     expect(detail.chat.title).toBe('Build a clean calculator app');
     expect(detail.chat.activeTurnId).toBeNull();
-    // 100k input ($0.30) + 10k output ($0.15) = $0.45
-    expect(detail.chat.totalCostUsd).toBe(0.45);
+    // Default model (Haiku 5.5): 100k input ($0.10) + 10k output ($0.05) = $0.15
+    expect(detail.chat.totalCostUsd).toBe(0.15);
     expect(detail.messages).toHaveLength(2);
     expect(detail.messages[1]?.role).toBe('assistant');
     expect((detail.messages[1]?.metadata as { usage?: { costUsd: number } })?.usage?.costUsd).toBe(
-      0.45,
+      0.15,
     );
   });
 
@@ -442,14 +442,14 @@ describe('TurnsController & TurnsService E2E state machine (Postgres + Redis)', 
       .where(eq(turns.id, pausedDetail.activeTurn!.id));
     expect(turnRow?.status).toBe('COMPLETED');
     expect(turnRow?.pausedDurationMs).toBeGreaterThanOrEqual(70);
-    // Cost merges pause segment ($0.045) + continuation segment ($0.09) = $0.135
-    expect(turnRow?.usageJson?.costUsd).toBe(0.135);
+    // Haiku cost merges pause segment ($0.015) + continuation segment ($0.03) = $0.045
+    expect(turnRow?.usageJson?.costUsd).toBe(0.045);
 
     const finalDetail = (await (
       await fetch(`${baseUrl}/chats/${chat.id}`)
     ).json()) as ChatDetailDto;
     expect(finalDetail.activeTurn).toBeNull();
-    expect(finalDetail.chat.totalCostUsd).toBe(0.135);
+    expect(finalDetail.chat.totalCostUsd).toBe(0.045);
     const assistantMsg = finalDetail.messages.find((m) => m.role === 'assistant');
     expect(
       (assistantMsg?.metadata as { activeDurationMs?: number })?.activeDurationMs,
@@ -692,6 +692,15 @@ describe('TurnsController & TurnsService E2E state machine (Postgres + Redis)', 
     const stopRes = await fetch(`${baseUrl}/chats/${chat.id}/stop`, { method: 'POST' });
     expect(stopRes.status).toBe(201);
     expect(cleanupSpy).toHaveBeenCalledWith(chat.id);
+
+    // Stopped assistant message persists clear Stopped by user feedback even with zero text parts
+    const stoppedDetail = (await (
+      await fetch(`${baseUrl}/chats/${chat.id}`)
+    ).json()) as ChatDetailDto;
+    const stoppedAssistant = stoppedDetail.messages.find((m) => m.role === 'assistant');
+    expect(
+      (stoppedAssistant?.metadata as { stopped?: boolean } | undefined)?.stopped,
+    ).toBe(true);
 
     // Sending "again" immediately after Stop resolves must NOT hit 409 Conflict
     const againRes = await fetch(`${baseUrl}/chats/${chat.id}/messages`, {

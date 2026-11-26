@@ -25,6 +25,7 @@ const WORKSPACE_INSTRUCTIONS = [
   `Your project root is ${env.SANDBOX_WORKSPACE_DIR}. Keep all project files inside ${env.SANDBOX_WORKSPACE_DIR}.`,
   'Node.js 24, pnpm, git, python3, and ripgrep are available.',
   `When building a web application, configure and start its dev server bound to 0.0.0.0 on port ${env.SANDBOX_DEV_PORT} (for example: vite --host 0.0.0.0 --port ${env.SANDBOX_DEV_PORT}) so the live preview panel can render it.`,
+  'When responding to the user, speak in plain product language: never mention internal port numbers (such as 8080), IP addresses (0.0.0.0 or 127.0.0.1), container or sandbox names, temporary paths, or shell commands — refer only to project files and the Live Preview panel.',
   'If an important product or architecture requirement is ambiguous, ask the user before making big assumptions.',
 ].join(' ');
 

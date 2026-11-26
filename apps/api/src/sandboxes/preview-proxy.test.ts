@@ -237,7 +237,9 @@ describe('PreviewProxyService HTTP, root-asset, and WebSocket HMR integration', 
     expect(previewRes.status).toBe(503);
     expect(previewRes.headers.get('content-type')).toContain('text/html');
     const html = await previewRes.text();
+    expect(html).toContain('data-aw-waiting="true"');
     expect(html).toContain('color-scheme: dark');
+    expect(html).toContain('role="progressbar"');
     expect(html).toContain('Starting your workspace');
     expect(html).not.toMatch(/sandbox|container|dev server|port\s*8080/i);
 

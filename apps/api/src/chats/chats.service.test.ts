@@ -63,10 +63,10 @@ describe('ChatsService unit behavior', () => {
     expect(insertSpy).not.toHaveBeenCalled();
   });
 
-  it('defaults opencode harness to anthropic/claude-sonnet-5-5', async () => {
+  it('defaults opencode harness to anthropic/claude-haiku-5-5', async () => {
     const row = makeChatRow({
       defaultHarness: 'opencode',
-      defaultModel: 'anthropic/claude-sonnet-5-5',
+      defaultModel: 'anthropic/claude-haiku-5-5',
     });
     const returning = vi.fn().mockResolvedValue([row]);
     const values = vi.fn().mockReturnValue({ returning });
@@ -78,9 +78,9 @@ describe('ChatsService unit behavior', () => {
     expect(values).toHaveBeenCalledWith({
       title: 'New chat',
       defaultHarness: 'opencode',
-      defaultModel: 'anthropic/claude-sonnet-5-5',
+      defaultModel: 'anthropic/claude-haiku-5-5',
     });
-    expect(created.defaultModel).toBe('anthropic/claude-sonnet-5-5');
+    expect(created.defaultModel).toBe('anthropic/claude-haiku-5-5');
     expect(created.totalCostUsd).toBe(0);
   });
 

@@ -35,14 +35,14 @@ export const HARNESS_CATALOG: Record<
     description: 'Anthropic Claude Agent SDK coding harness',
     models: [
       {
-        id: 'claude-sonnet-5-5',
-        label: 'Claude Sonnet 5.5',
+        id: 'claude-haiku-5-5',
+        label: 'Claude Haiku 5.5',
         harness: 'claude-code',
         contextLimitTokens: 200_000,
       },
       {
-        id: 'claude-haiku-5-5',
-        label: 'Claude Haiku 5.5',
+        id: 'claude-sonnet-5-5',
+        label: 'Claude Sonnet 5.5',
         harness: 'claude-code',
         contextLimitTokens: 200_000,
       },
@@ -60,14 +60,14 @@ export const HARNESS_CATALOG: Record<
     description: 'OpenCode multi-model terminal coding harness',
     models: [
       {
-        id: 'anthropic/claude-sonnet-5-5',
-        label: 'Claude Sonnet 5.5',
+        id: 'anthropic/claude-haiku-5-5',
+        label: 'Claude Haiku 5.5',
         harness: 'opencode',
         contextLimitTokens: 200_000,
       },
       {
-        id: 'anthropic/claude-haiku-5-5',
-        label: 'Claude Haiku 5.5',
+        id: 'anthropic/claude-sonnet-5-5',
+        label: 'Claude Sonnet 5.5',
         harness: 'opencode',
         contextLimitTokens: 200_000,
       },
@@ -82,7 +82,7 @@ export const HARNESS_CATALOG: Record<
 };
 
 export const DEFAULT_HARNESS: HarnessId = 'claude-code';
-export const DEFAULT_MODEL = 'claude-sonnet-5-5';
+export const DEFAULT_MODEL = 'claude-haiku-5-5';
 
 const SONNET_RATES: ModelPricingRates = {
   inputUsdPerMillion: 3,
