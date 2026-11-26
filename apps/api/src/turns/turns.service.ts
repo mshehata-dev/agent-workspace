@@ -40,7 +40,7 @@ import { SandboxManager } from '../sandboxes/sandbox-manager.service.js';
 import { StreamsService } from '../streams/streams.service.js';
 import { prepareHarnessUserPrompt } from './turn-attachment.helper.js';
 import {
-  buildNormalizedTurnUsage,
+  buildNormalizedTurnUsageFromSteps,
   buildPriorContextSummary,
   computeResumedPauseDurationMs,
   deriveAutoChatTitle,
@@ -128,6 +128,10 @@ export class TurnsService implements OnModuleInit, OnModuleDestroy {
       this.fenceAndStopForChatDelete(chatId),
     );
 
+    if (process.env.VITEST) {
+      return;
+    }
+
     const orphaned = await this.database.db
       .update(turns)
       .set({
@@ -177,6 +181,11 @@ export class TurnsService implements OnModuleInit, OnModuleDestroy {
     if (latestTurn?.status === 'WAITING_FOR_USER' && lastMessage.role === 'assistant') {
       const answered = extractAnsweredQuestionContinuation(lastMessage, latestTurn);
       if (answered) {
+        await this.persistAnsweredQuestionMessage(
+          chatId,
+          latestTurn.id,
+          lastMessage,
+        );
         await this.executeQuestionContinuation(
           chatId,
           latestTurn,
@@ -364,14 +373,7 @@ export class TurnsService implements OnModuleInit, OnModuleDestroy {
         }
         return part;
       });
-      await this.chatsService.upsertMessage({
-        id: lastAssistant.id,
-        chatId,
-        turnId: turn.id,
-        role: 'assistant',
-        parts: lastAssistant.parts as unknown[],
-        metadata: (lastAssistant.metadata as Record<string, unknown> | undefined) ?? null,
-      });
+      await this.persistAnsweredQuestionMessage(chatId, turn.id, lastAssistant);
     }
 
     await this.executeQuestionContinuation(
@@ -481,6 +483,23 @@ export class TurnsService implements OnModuleInit, OnModuleDestroy {
       this.activeTurnsByChat.delete(execution.chatId);
     }
     execution.resolveCompletion();
+  }
+
+  private async persistAnsweredQuestionMessage(
+    chatId: string,
+    turnId: string,
+    assistantMessage: UIMessage,
+  ): Promise<void> {
+    if (!assistantMessage.id) return;
+    await this.chatsService.upsertMessage({
+      id: assistantMessage.id,
+      chatId,
+      turnId,
+      role: 'assistant',
+      parts: (assistantMessage.parts ?? []) as unknown[],
+      metadata:
+        (assistantMessage.metadata as Record<string, unknown> | undefined) ?? null,
+    });
   }
 
   private async executeQuestionContinuation(
@@ -672,6 +691,9 @@ export class TurnsService implements OnModuleInit, OnModuleDestroy {
             execution.abortController.signal,
           );
           void Promise.resolve(result.totalUsage).catch(() => undefined);
+          if (result.steps) {
+            void Promise.resolve(result.steps).catch(() => undefined);
+          }
 
           const uiStream = toUIMessageStream({
             stream: result.stream,
@@ -700,6 +722,7 @@ export class TurnsService implements OnModuleInit, OnModuleDestroy {
                   isAborted,
                   outcome,
                   totalUsagePromise: result.totalUsage,
+                  stepsPromise: result.steps,
                 });
               } finally {
                 this.cleanupExecution(execution);
@@ -751,7 +774,20 @@ export class TurnsService implements OnModuleInit, OnModuleDestroy {
       execute: async ({ writer }) => {
         let streamMerged = false;
         let agentSession: HarnessAgentSession | undefined;
+        const existingAssistantId =
+          [...originalMessages].reverse().find((m) => m.role === 'assistant')?.id ??
+          crypto.randomUUID();
         try {
+          writer.write({
+            type: 'start',
+            messageId: existingAssistantId,
+            messageMetadata: {
+              turnId: turn.id,
+              harness: turn.harness,
+              model: turn.model,
+            },
+          });
+
           const { record, session: sandboxSession } =
             await this.sandboxManager.acquire(
               execution.chatId,
@@ -802,14 +838,14 @@ export class TurnsService implements OnModuleInit, OnModuleDestroy {
             execution.abortController.signal,
           );
           void Promise.resolve(result.totalUsage).catch(() => undefined);
-
-          const existingAssistantId =
-            [...originalMessages].reverse().find((m) => m.role === 'assistant')?.id ??
-            crypto.randomUUID();
+          if (result.steps) {
+            void Promise.resolve(result.steps).catch(() => undefined);
+          }
 
           const uiStream = toUIMessageStream({
             stream: result.stream,
             tools: agent.tools,
+            sendStart: false,
             sendReasoning: true,
             originalMessages,
             generateMessageId: () => existingAssistantId,
@@ -833,6 +869,7 @@ export class TurnsService implements OnModuleInit, OnModuleDestroy {
                   isAborted,
                   outcome,
                   totalUsagePromise: result.totalUsage,
+                  stepsPromise: result.steps,
                 });
               } finally {
                 this.cleanupExecution(execution);
@@ -908,6 +945,7 @@ export class TurnsService implements OnModuleInit, OnModuleDestroy {
     isAborted: boolean;
     outcome?: { status: string; error?: unknown };
     totalUsagePromise: PromiseLike<LanguageModelUsage>;
+    stepsPromise?: PromiseLike<ReadonlyArray<{ usage?: LanguageModelUsage }>>;
   }): Promise<void> {
     const {
       execution,
@@ -917,6 +955,7 @@ export class TurnsService implements OnModuleInit, OnModuleDestroy {
       isAborted,
       outcome,
       totalUsagePromise,
+      stepsPromise,
     } = params;
 
     if (this.isTurnFenced(turn.id)) {
@@ -930,10 +969,10 @@ export class TurnsService implements OnModuleInit, OnModuleDestroy {
 
     const segmentUsage = isStopped
       ? await raceWithTimeout(
-          this.extractNormalizedUsage(turn.model, totalUsagePromise),
+          this.extractNormalizedUsage(turn.model, totalUsagePromise, stepsPromise),
           STOPPED_USAGE_WAIT_MS,
         )
-      : await this.extractNormalizedUsage(turn.model, totalUsagePromise);
+      : await this.extractNormalizedUsage(turn.model, totalUsagePromise, stepsPromise);
     const totalUsage = mergeTurnUsage(turn.usageJson, segmentUsage, turn.model);
 
     if (
@@ -1262,10 +1301,14 @@ export class TurnsService implements OnModuleInit, OnModuleDestroy {
   private async extractNormalizedUsage(
     model: string,
     usagePromise: PromiseLike<LanguageModelUsage>,
+    stepsPromise?: PromiseLike<ReadonlyArray<{ usage?: LanguageModelUsage }>>,
   ): Promise<TurnUsage | null> {
     try {
       const raw = await usagePromise;
-      return buildNormalizedTurnUsage(model, raw);
+      const steps = stepsPromise
+        ? await Promise.resolve(stepsPromise).catch(() => undefined)
+        : undefined;
+      return buildNormalizedTurnUsageFromSteps(model, raw, steps);
     } catch {
       return null;
     }

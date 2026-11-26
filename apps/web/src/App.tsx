@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -51,7 +52,7 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip';
 import { ApiError, apiClient } from '@/lib/api';
-import { sanitizeUserError } from '@/lib/humanize';
+import { formatCostUsd, sanitizeUserError } from '@/lib/humanize';
 import { createAppQueryClient, queryKeys } from '@/lib/query-client';
 import { useTheme, type ThemePreference } from '@/lib/theme';
 import { cn } from '@/lib/utils';
@@ -387,22 +388,16 @@ function AppWorkspace() {
   const validActiveChatId =
     activeChatId && chats.some((c) => c.id === activeChatId)
       ? activeChatId
-      : null;
+      : (chats[0]?.id ?? null);
 
   // Keep activeChatId aligned with fetched chats once the conversation list loads.
   useEffect(() => {
     if (!chatsQuery.data) return;
-    if (
-      activeChatId !== null &&
-      chatsQuery.data.some((c) => c.id === activeChatId)
-    ) {
-      return;
-    }
-    const fallbackId = chatsQuery.data[0]?.id ?? null;
-    setActiveChatId(fallbackId);
-    persistActiveChatId(fallbackId);
+    if (validActiveChatId === activeChatId) return;
+    setActiveChatId(validActiveChatId);
+    persistActiveChatId(validActiveChatId);
     setSelectedFilePath(null);
-  }, [activeChatId, chatsQuery.data]);
+  }, [activeChatId, chatsQuery.data, validActiveChatId]);
 
   const chatDetailQuery = useQuery({
     queryKey: queryKeys.chatDetail(validActiveChatId ?? '__none__'),
@@ -878,14 +873,18 @@ function AppWorkspace() {
         : null;
   const appError = actionError ?? (showQueryError ? rawQueryError : null);
 
-  const initialUiMessages: UIMessage[] = chatDetail
-    ? chatDetail.messages.map((m) => ({
-        id: m.id,
-        role: m.role,
-        parts: m.parts as UIMessage['parts'],
-        metadata: m.metadata ?? undefined,
-      }))
-    : [];
+  const initialUiMessages: UIMessage[] = useMemo(
+    () =>
+      chatDetail
+        ? chatDetail.messages.map((m) => ({
+            id: m.id,
+            role: m.role,
+            parts: m.parts as UIMessage['parts'],
+            metadata: m.metadata ?? undefined,
+          }))
+        : [],
+    [chatDetail?.messages],
+  );
 
   const apiConfigured = harnessesInfo?.configured ?? true;
   const activeHarnessLabel = chatDetail
@@ -984,6 +983,19 @@ function AppWorkspace() {
                 <span className="hidden shrink-0 whitespace-nowrap rounded-full border border-border/70 bg-secondary/80 px-2.5 py-0.5 text-[11px] font-medium text-secondary-foreground xl:inline-flex">
                   {activeHarnessLabel}
                 </span>
+              )}
+
+              {chatDetail && (chatDetail.chat.totalCostUsd ?? 0) > 0 && (
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <span className="inline-flex shrink-0 whitespace-nowrap items-center rounded-full border border-border/70 bg-card px-2.5 py-0.5 text-[11px] font-medium tabular-nums text-muted-foreground">
+                      {formatCostUsd(chatDetail.chat.totalCostUsd ?? 0)}
+                    </span>
+                  </TooltipTrigger>
+                  <TooltipContent side="bottom">
+                    Total conversation API cost
+                  </TooltipContent>
+                </Tooltip>
               )}
             </div>
 

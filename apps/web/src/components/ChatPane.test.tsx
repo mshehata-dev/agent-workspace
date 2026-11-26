@@ -3,7 +3,7 @@ import type { UIMessage } from 'ai';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import { TooltipProvider } from '@/components/ui/tooltip';
-import { ChatPane } from './ChatPane';
+import { ChatPane, TurnUsageBreakdownCard } from './ChatPane';
 
 const sampleChat: ChatDetailDto['chat'] = {
   id: '11111111-1111-4111-8111-111111111111',
@@ -110,7 +110,8 @@ describe('ChatPane', () => {
     );
 
     expect(html).toContain('Worked for 12s');
-    expect(html).not.toContain('$');
+    expect(html).toContain('2.3k tokens');
+    expect(html).toContain('$0.0042');
     expect(html).toContain('Write');
     expect(html).toContain('index.html');
     expect(html).toContain('Waiting for your answer above to continue.');
@@ -186,5 +187,48 @@ describe('ChatPane', () => {
     expect(html).toContain('Response stopped by user.');
     expect(html).toContain('Stopped by user');
     expect(html).toContain('Worked for 1s');
+    expect(html).not.toContain('$');
+  });
+
+  it('renders detailed per-model token and context usage breakdown table', () => {
+    const html = renderToStaticMarkup(
+      <TurnUsageBreakdownCard
+        usage={{
+          inputTokens: 3_100,
+          cacheReadTokens: 38_000,
+          cacheWriteTokens: 4_200,
+          outputTokens: 2_600,
+          costUsd: 0.084,
+          contextUsedTokens: 47_900,
+          contextLimitTokens: 200_000,
+          byModel: [
+            {
+              model: 'claude-sonnet-5-5',
+              inputTokens: 3_100,
+              cacheReadTokens: 38_000,
+              cacheWriteTokens: 4_200,
+              outputTokens: 2_600,
+              costUsd: 0.079,
+            },
+            {
+              model: 'anthropic/claude-haiku-5-5',
+              inputTokens: 900,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+              outputTokens: 200,
+              costUsd: 0.005,
+            },
+          ],
+        }}
+      />,
+    );
+
+    expect(html).toContain('Usage for this reply');
+    expect(html).toContain('sonnet-5-5');
+    expect(html).toContain('haiku-5-5');
+    expect(html).toContain('3.1k');
+    expect(html).toContain('38k / 4.2k');
+    expect(html).toContain('Context used');
+    expect(html).toContain('48k / 200k');
   });
 });

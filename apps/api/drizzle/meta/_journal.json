@@ -8,6 +8,13 @@
       "when": 1795700972759,
       "tag": "0000_init_schema",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1795725366824,
+      "tag": "0001_default_haiku_model",
+      "breakpoints": true
     }
   ]
 }

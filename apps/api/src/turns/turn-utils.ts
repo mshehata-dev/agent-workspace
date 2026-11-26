@@ -1,5 +1,6 @@
 import {
   buildTurnUsage,
+  calculateModelCostUsd,
   HarnessIdSchema,
   resolveModelPricing,
   type PendingAgentQuestion,
@@ -75,23 +76,136 @@ export function computeResumedPauseDurationMs(
   return Math.max(0, turn.pausedDurationMs) + addedPauseMs;
 }
 
+interface NormalizedStepCounts {
+  inputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  outputTokens: number;
+}
+
+function extractNormalizedTokenCounts(
+  usage: LanguageModelUsage | null | undefined,
+): NormalizedStepCounts | null {
+  if (!usage) return null;
+  const cacheReadTokens = Math.max(0, usage.inputTokenDetails?.cacheReadTokens ?? 0);
+  const cacheWriteTokens = Math.max(0, usage.inputTokenDetails?.cacheWriteTokens ?? 0);
+  const totalInputTokens = Math.max(0, usage.inputTokens ?? 0);
+  // AI SDK LanguageModelUsage reports total input tokens including cache read/write,
+  // while uncached input tokens belong in inputTokenDetails.noCacheTokens.
+  const inputTokens = Math.max(
+    0,
+    usage.inputTokenDetails?.noCacheTokens ??
+      Math.max(0, totalInputTokens - cacheReadTokens - cacheWriteTokens),
+  );
+  const outputTokens = Math.max(0, usage.outputTokens ?? 0);
+
+  return { inputTokens, cacheReadTokens, cacheWriteTokens, outputTokens };
+}
+
 export function buildNormalizedTurnUsage(
   model: string,
   usage: LanguageModelUsage | null | undefined,
 ): TurnUsage | null {
-  if (!usage) return null;
-  const inputTokens = usage.inputTokens ?? 0;
-  const outputTokens = usage.outputTokens ?? 0;
-  const cacheReadTokens = usage.inputTokenDetails?.cacheReadTokens ?? 0;
-  const cacheWriteTokens = usage.inputTokenDetails?.cacheWriteTokens ?? 0;
+  const counts = extractNormalizedTokenCounts(usage);
+  if (!counts) return null;
 
   return buildTurnUsage({
     model,
-    inputTokens,
-    cacheReadTokens,
-    cacheWriteTokens,
-    outputTokens,
+    ...counts,
   });
+}
+
+/**
+ * Computes turn usage across individual model steps when available so per-request
+ * thresholds (such as Haiku 5.5's >100k prompt tier) evaluate per step rather than
+ * on cumulative multi-step token sums, while keeping `totalUsage` authoritative.
+ */
+export function buildNormalizedTurnUsageFromSteps(
+  model: string,
+  totalUsage: LanguageModelUsage | null | undefined,
+  steps?: ReadonlyArray<{ usage?: LanguageModelUsage | null }>,
+): TurnUsage | null {
+  const total = extractNormalizedTokenCounts(totalUsage);
+  if (!total) return null;
+
+  const nonZeroSteps = (steps ?? [])
+    .map((step) => extractNormalizedTokenCounts(step?.usage))
+    .filter(
+      (step): step is NormalizedStepCounts =>
+        step != null &&
+        step.inputTokens + step.cacheReadTokens + step.cacheWriteTokens + step.outputTokens > 0,
+    );
+
+  if (nonZeroSteps.length <= 1) {
+    return buildTurnUsage({ model, ...total });
+  }
+
+  const summedSteps = nonZeroSteps.reduce(
+    (acc, step) => ({
+      inputTokens: acc.inputTokens + step.inputTokens,
+      cacheReadTokens: acc.cacheReadTokens + step.cacheReadTokens,
+      cacheWriteTokens: acc.cacheWriteTokens + step.cacheWriteTokens,
+      outputTokens: acc.outputTokens + step.outputTokens,
+    }),
+    { inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 },
+  );
+
+  const stepsExceedTotal =
+    summedSteps.inputTokens > total.inputTokens ||
+    summedSteps.cacheReadTokens > total.cacheReadTokens ||
+    summedSteps.cacheWriteTokens > total.cacheWriteTokens ||
+    summedSteps.outputTokens > total.outputTokens;
+  if (stepsExceedTotal) {
+    return buildTurnUsage({ model, ...total });
+  }
+
+  const remainder: NormalizedStepCounts = {
+    inputTokens: total.inputTokens - summedSteps.inputTokens,
+    cacheReadTokens: total.cacheReadTokens - summedSteps.cacheReadTokens,
+    cacheWriteTokens: total.cacheWriteTokens - summedSteps.cacheWriteTokens,
+    outputTokens: total.outputTokens - summedSteps.outputTokens,
+  };
+  const hasRemainder =
+    remainder.inputTokens +
+      remainder.cacheReadTokens +
+      remainder.cacheWriteTokens +
+      remainder.outputTokens >
+    0;
+
+  const pricedSegments = hasRemainder ? [...nonZeroSteps, remainder] : nonZeroSteps;
+  const costUsd =
+    Math.round(
+      pricedSegments.reduce(
+        (sum, segment) => sum + calculateModelCostUsd({ model, ...segment }),
+        0,
+      ) * 1_000_000,
+    ) / 1_000_000;
+
+  const lastStep = nonZeroSteps[nonZeroSteps.length - 1]!;
+  const lastStepPromptTokens =
+    lastStep.inputTokens + lastStep.cacheReadTokens + lastStep.cacheWriteTokens;
+  const lastStepContextUsed = lastStepPromptTokens + lastStep.outputTokens;
+  const rates = resolveModelPricing(model, lastStepPromptTokens);
+
+  return {
+    inputTokens: total.inputTokens,
+    cacheReadTokens: total.cacheReadTokens,
+    cacheWriteTokens: total.cacheWriteTokens,
+    outputTokens: total.outputTokens,
+    costUsd,
+    contextUsedTokens: lastStepContextUsed,
+    contextLimitTokens: rates.contextLimitTokens,
+    byModel: [
+      {
+        model,
+        inputTokens: total.inputTokens,
+        cacheReadTokens: total.cacheReadTokens,
+        cacheWriteTokens: total.cacheWriteTokens,
+        outputTokens: total.outputTokens,
+        costUsd,
+      },
+    ],
+  };
 }
 
 /** Sums token counts and USD costs across pause/continue segments of one turn. */

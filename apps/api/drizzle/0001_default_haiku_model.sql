@@ -1,0 +1,1 @@
+ALTER TABLE "chats" ALTER COLUMN "default_model" SET DEFAULT 'claude-haiku-5-5';

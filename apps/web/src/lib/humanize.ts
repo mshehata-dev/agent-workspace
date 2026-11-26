@@ -82,30 +82,63 @@ export function sanitizeUserError(
   const trimmed = raw.trim();
   if (!trimmed) return fallback;
 
+  let normalized = trimmed;
+  if (normalized.startsWith('{') && normalized.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(normalized) as {
+        statusCode?: unknown;
+        message?: unknown;
+      };
+      const parsedMsg =
+        typeof parsed.message === 'string' ? parsed.message.trim() : '';
+      const status =
+        typeof parsed.statusCode === 'number' ? parsed.statusCode : null;
+
+      if (
+        status === 413 ||
+        /request entity too large|payload too large/i.test(parsedMsg)
+      ) {
+        return 'Your message or attachments are too large to send. Try smaller or fewer files.';
+      }
+      if (status !== null && status >= 500) {
+        return 'The assistant service ran into a temporary issue. Please try again.';
+      }
+      if (parsedMsg) {
+        normalized = parsedMsg;
+      }
+    } catch {
+      // Leave non-JSON error text untouched
+    }
+  }
+
+  if (/\b413\b|request entity too large|payload too large/i.test(normalized)) {
+    return 'Your message or attachments are too large to send. Try smaller or fewer files.';
+  }
+
   if (
-    /upload failed/i.test(trimmed) ||
-    /(?:status=|request failed \()5\d\d/i.test(trimmed) ||
-    /^(?:failed to fetch|load failed|networkerror\b)/i.test(trimmed)
+    /upload failed/i.test(normalized) ||
+    /(?:status=|request failed \()5\d\d/i.test(normalized) ||
+    /^(?:failed to fetch|load failed|networkerror\b)/i.test(normalized)
   ) {
-    if (/upload/i.test(trimmed)) {
+    if (/upload/i.test(normalized)) {
       return 'Could not upload the attachment. Please check the file and try again.';
     }
     return 'The assistant service ran into a temporary issue. Please try again.';
   }
-  if (/internal server error/i.test(trimmed)) {
+  if (/internal server error/i.test(normalized)) {
     return 'Something went wrong on our end. Please try again in a moment.';
   }
-  if (/failed to inspect workspace files|eval|SyntaxError/i.test(trimmed)) {
+  if (/failed to inspect workspace files|eval|SyntaxError/i.test(normalized)) {
     return 'Could not load the project file list right now. Click refresh to try again.';
   }
-  if (/ECONNREFUSED|ENOTFOUND|network|fetch failed|Failed to fetch/i.test(trimmed)) {
+  if (/ECONNREFUSED|ENOTFOUND|network|fetch failed|Failed to fetch/i.test(normalized)) {
     return 'Unable to reach the assistant server right now. Check your connection and try again.';
   }
-  if (/turn is already running|409/i.test(trimmed)) {
+  if (/turn is already running|409/i.test(normalized)) {
     return 'The assistant is still finishing the previous step. Wait a moment or press Stop first.';
   }
 
-  return trimmed
+  return normalized
     .replace(/\/api\/(?:chats\/[a-f0-9-]+\/)?preview(?:\/[a-f0-9-]+)?\/?/gi, 'live preview')
     .replace(/OpenSandbox container/gi, 'workspace environment')
     .replace(/`/g, '')

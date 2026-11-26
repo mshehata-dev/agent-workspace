@@ -1,11 +1,23 @@
 import type { IncomingMessage, Server } from 'node:http';
 import type { Socket } from 'node:net';
 import type { INestApplication } from '@nestjs/common';
+import type { NestExpressApplication } from '@nestjs/platform-express';
 import { env } from './config/env.js';
 import { PreviewProxyService } from './sandboxes/preview-proxy.service.js';
 
-/** Applies global routing prefix, CORS origins, preview proxy hooks, and shutdown hooks. */
+export const MAX_REQUEST_BODY_LIMIT = '64mb';
+
+/** Applies global routing prefix, body limits, CORS origins, preview proxy hooks, and shutdown hooks. */
 export function configureApp(app: INestApplication): void {
+  const expressApp = app as INestApplication & Partial<NestExpressApplication>;
+  if (typeof expressApp.useBodyParser === 'function') {
+    expressApp.useBodyParser('json', { limit: MAX_REQUEST_BODY_LIMIT });
+    expressApp.useBodyParser('urlencoded', {
+      limit: MAX_REQUEST_BODY_LIMIT,
+      extended: true,
+    });
+  }
+
   app.setGlobalPrefix('api');
 
   const allowedOrigins = Array.from(

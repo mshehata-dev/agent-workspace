@@ -14,10 +14,12 @@ import {
   type HarnessId,
   type SandboxDto,
   type TurnDto,
+  type TurnUsage,
 } from '@agent-workspace/shared';
 import {
   AlertCircle,
   Clock,
+  Coins,
   FileText,
   FolderSearch,
   Globe,
@@ -72,8 +74,15 @@ import {
   ToolInput,
   ToolOutput,
 } from '@/components/ai-elements/tool';
+import {
+  HoverCard,
+  HoverCardContent,
+  HoverCardTrigger,
+} from '@/components/ui/hover-card';
 import { apiClient } from '@/lib/api';
 import {
+  formatCompactTokens,
+  formatCostUsd,
   formatDurationMs,
   formatToolDisplay,
   sanitizeUserError,
@@ -100,6 +109,41 @@ const STARTER_PROMPTS = [
 interface ExtractedTurnTelemetry {
   activeDurationMs: number | null;
   stopped: boolean;
+  usage: TurnUsage | null;
+  model: string | null;
+}
+
+function parseTurnUsage(raw: unknown): TurnUsage | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const rec = raw as Record<string, unknown>;
+  if (
+    typeof rec['inputTokens'] !== 'number' ||
+    typeof rec['outputTokens'] !== 'number' ||
+    typeof rec['costUsd'] !== 'number'
+  ) {
+    return null;
+  }
+
+  return {
+    inputTokens: rec['inputTokens'],
+    outputTokens: rec['outputTokens'],
+    cacheReadTokens:
+      typeof rec['cacheReadTokens'] === 'number' ? rec['cacheReadTokens'] : 0,
+    cacheWriteTokens:
+      typeof rec['cacheWriteTokens'] === 'number' ? rec['cacheWriteTokens'] : 0,
+    costUsd: rec['costUsd'],
+    contextUsedTokens:
+      typeof rec['contextUsedTokens'] === 'number'
+        ? rec['contextUsedTokens']
+        : undefined,
+    contextLimitTokens:
+      typeof rec['contextLimitTokens'] === 'number'
+        ? rec['contextLimitTokens']
+        : undefined,
+    byModel: Array.isArray(rec['byModel'])
+      ? (rec['byModel'] as TurnUsage['byModel'])
+      : undefined,
+  };
 }
 
 function extractTurnTelemetry(metadata: unknown): ExtractedTurnTelemetry | null {
@@ -108,9 +152,15 @@ function extractTurnTelemetry(metadata: unknown): ExtractedTurnTelemetry | null 
   const activeDurationMs =
     typeof rec['activeDurationMs'] === 'number' ? rec['activeDurationMs'] : null;
   const stopped = rec['stopped'] === true;
+  const usage = parseTurnUsage(rec['usage']);
+  const model = typeof rec['model'] === 'string' ? rec['model'] : null;
 
-  if (activeDurationMs === null && !stopped) return null;
-  return { activeDurationMs, stopped };
+  if (activeDurationMs === null && !stopped && usage === null) return null;
+  return { activeDurationMs, stopped, usage, model };
+}
+
+function formatShortModelName(modelId: string): string {
+  return modelId.replace(/^anthropic\//i, '').replace(/^claude-/i, '');
 }
 
 function AttachmentPreviewStrip() {
@@ -197,8 +247,108 @@ function getToolKindIcon(kind: 'read' | 'write' | 'run' | 'search' | 'web' | 'ot
   }
 }
 
+export function TurnUsageBreakdownCard({
+  usage,
+  fallbackModel,
+}: {
+  usage: TurnUsage;
+  fallbackModel?: string | null;
+}) {
+  const totalTokens =
+    usage.inputTokens +
+    usage.cacheReadTokens +
+    usage.cacheWriteTokens +
+    usage.outputTokens;
+  const contextUsed = usage.contextUsedTokens ?? totalTokens;
+  const contextLimit = usage.contextLimitTokens ?? 200_000;
+  const contextPct =
+    contextLimit > 0 ? Math.min(100, Math.round((contextUsed / contextLimit) * 100)) : 0;
+  const modelRows =
+    usage.byModel && usage.byModel.length > 0
+      ? usage.byModel
+      : [
+          {
+            model: fallbackModel ?? 'assistant',
+            inputTokens: usage.inputTokens,
+            cacheWriteTokens: usage.cacheWriteTokens,
+            cacheReadTokens: usage.cacheReadTokens,
+            outputTokens: usage.outputTokens,
+            costUsd: usage.costUsd,
+          },
+        ];
+
+  return (
+    <div className="space-y-2.5 text-xs">
+      <div className="flex items-center justify-between">
+        <span className="font-semibold text-foreground">Usage for this reply</span>
+        <span className="font-mono text-[11px] font-medium tabular-nums text-muted-foreground">
+          {formatCostUsd(usage.costUsd)}
+        </span>
+      </div>
+
+      <table className="w-full border-collapse text-[11px] tabular-nums">
+        <thead>
+          <tr className="border-b border-border/70 text-[10px] font-medium tracking-wide text-muted-foreground uppercase">
+            <th className="py-1 pr-2 text-left font-medium">Model</th>
+            <th className="py-1 px-1.5 text-right font-medium">In</th>
+            <th className="py-1 px-1.5 text-right font-medium">Cache R/W</th>
+            <th className="py-1 px-1.5 text-right font-medium">Out</th>
+            <th className="py-1 pl-1.5 text-right font-medium">$</th>
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-border/50">
+          {modelRows.map((row) => (
+            <tr key={row.model}>
+              <td className="py-1 pr-2 font-mono text-[11px] text-foreground">
+                {formatShortModelName(row.model)}
+              </td>
+              <td className="py-1 px-1.5 text-right text-muted-foreground">
+                {formatCompactTokens(row.inputTokens)}
+              </td>
+              <td className="py-1 px-1.5 text-right text-muted-foreground">
+                {formatCompactTokens(row.cacheReadTokens)} /{' '}
+                {formatCompactTokens(row.cacheWriteTokens)}
+              </td>
+              <td className="py-1 px-1.5 text-right text-muted-foreground">
+                {formatCompactTokens(row.outputTokens)}
+              </td>
+              <td className="py-1 pl-1.5 text-right font-medium text-foreground">
+                {formatCostUsd(row.costUsd).replace(/^\$/, '')}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+
+      <div className="space-y-1 border-t border-border/60 pt-2">
+        <div className="flex items-center justify-between text-[11px] tabular-nums">
+          <span className="text-muted-foreground">Context used</span>
+          <span className="font-medium text-foreground">
+            {formatCompactTokens(contextUsed)} / {formatCompactTokens(contextLimit)}
+          </span>
+        </div>
+        <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+          <div
+            className="h-full rounded-full bg-primary/75 transition-all"
+            style={{ width: `${contextPct}%` }}
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function TurnTelemetryBadge({ telemetry }: { telemetry: ExtractedTurnTelemetry }) {
-  if (!telemetry.stopped && telemetry.activeDurationMs === null) return null;
+  if (!telemetry.stopped && telemetry.activeDurationMs === null && !telemetry.usage) {
+    return null;
+  }
+
+  const totalTokens = telemetry.usage
+    ? telemetry.usage.inputTokens +
+      telemetry.usage.cacheReadTokens +
+      telemetry.usage.cacheWriteTokens +
+      telemetry.usage.outputTokens
+    : 0;
 
   return (
     <div className="mt-1 flex flex-wrap items-center gap-1.5">
@@ -213,6 +363,28 @@ function TurnTelemetryBadge({ telemetry }: { telemetry: ExtractedTurnTelemetry }
           <Clock className="size-3 shrink-0" aria-hidden="true" />
           <span>Worked for {formatDurationMs(telemetry.activeDurationMs)}</span>
         </span>
+      )}
+      {telemetry.usage && (
+        <HoverCard openDelay={150} closeDelay={100}>
+          <HoverCardTrigger asChild>
+            <button
+              type="button"
+              aria-label="Token and cost usage breakdown"
+              className="inline-flex items-center gap-1.5 rounded-full border border-border/60 bg-muted/40 px-2.5 py-0.5 text-[11px] tabular-nums text-muted-foreground transition-colors hover:border-border hover:bg-muted/70 hover:text-foreground"
+            >
+              <Coins className="size-3 shrink-0" aria-hidden="true" />
+              <span>
+                {formatCompactTokens(totalTokens)} tokens · {formatCostUsd(telemetry.usage.costUsd)}
+              </span>
+            </button>
+          </HoverCardTrigger>
+          <HoverCardContent align="start" className="w-80 p-3.5">
+            <TurnUsageBreakdownCard
+              usage={telemetry.usage}
+              fallbackModel={telemetry.model}
+            />
+          </HoverCardContent>
+        </HoverCard>
       )}
     </div>
   );

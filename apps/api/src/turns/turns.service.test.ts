@@ -174,12 +174,12 @@ describe('TurnsController & TurnsService E2E state machine (Postgres + Redis)', 
 
     expect(detail.chat.title).toBe('Build a clean calculator app');
     expect(detail.chat.activeTurnId).toBeNull();
-    // Default model (Haiku 5.5): 100k input ($0.10) + 10k output ($0.05) = $0.15
-    expect(detail.chat.totalCostUsd).toBe(0.15);
+    // Default model (Haiku 5.5, <=100k prompt): 100k input ($0.01) + 10k output ($0.005) = $0.015
+    expect(detail.chat.totalCostUsd).toBe(0.015);
     expect(detail.messages).toHaveLength(2);
     expect(detail.messages[1]?.role).toBe('assistant');
     expect((detail.messages[1]?.metadata as { usage?: { costUsd: number } })?.usage?.costUsd).toBe(
-      0.15,
+      0.015,
     );
   });
 
@@ -442,14 +442,14 @@ describe('TurnsController & TurnsService E2E state machine (Postgres + Redis)', 
       .where(eq(turns.id, pausedDetail.activeTurn!.id));
     expect(turnRow?.status).toBe('COMPLETED');
     expect(turnRow?.pausedDurationMs).toBeGreaterThanOrEqual(70);
-    // Haiku cost merges pause segment ($0.015) + continuation segment ($0.03) = $0.045
-    expect(turnRow?.usageJson?.costUsd).toBe(0.045);
+    // Haiku cost (<=100k tier) merges pause segment ($0.0015) + continuation segment ($0.003) = $0.0045
+    expect(turnRow?.usageJson?.costUsd).toBe(0.0045);
 
     const finalDetail = (await (
       await fetch(`${baseUrl}/chats/${chat.id}`)
     ).json()) as ChatDetailDto;
     expect(finalDetail.activeTurn).toBeNull();
-    expect(finalDetail.chat.totalCostUsd).toBe(0.045);
+    expect(finalDetail.chat.totalCostUsd).toBe(0.0045);
     const assistantMsg = finalDetail.messages.find((m) => m.role === 'assistant');
     expect(
       (assistantMsg?.metadata as { activeDurationMs?: number })?.activeDurationMs,
@@ -714,5 +714,69 @@ describe('TurnsController & TurnsService E2E state machine (Postgres + Redis)', 
     expect(await againRes.text()).toContain('AGAIN_OK');
 
     await streamPromise.then((r) => r.text()).catch(() => undefined);
+  });
+
+  it('accepts message payloads larger than Express default 100kb limit (e.g. image attachments)', async () => {
+    const chat = await createTestChat('Large Attachment Payload');
+    stubAcquire(chat.id);
+    vi.spyOn(harnessAuth, 'validateCredentialsForHarness').mockReturnValue(undefined);
+
+    const mockSession: Partial<HarnessAgentSession> = {
+      sessionId: 'harness-sess-large',
+      isResume: false,
+      hasUnfinishedTurn: () => false,
+      stop: vi.fn().mockResolvedValue({ harnessId: 'claude-code', type: 'resume-session' }),
+    };
+
+    const mockAgent = {
+      tools: {},
+      stream: vi.fn().mockImplementation(async () => ({
+        totalUsage: Promise.resolve({ inputTokens: 200, outputTokens: 10 }),
+        stream: new ReadableStream({
+          start(controller) {
+            controller.enqueue({ type: 'start' });
+            controller.enqueue({ type: 'start-step', request: {}, warnings: [] });
+            controller.enqueue({ type: 'text-start', id: 't-big' });
+            controller.enqueue({ type: 'text-delta', id: 't-big', text: 'LARGE_PAYLOAD_OK' });
+            controller.enqueue({ type: 'text-end', id: 't-big' });
+            controller.enqueue({
+              type: 'finish-step',
+              finishReason: 'stop',
+              usage: { inputTokens: 200, outputTokens: 10 },
+              response: { id: 'resp-big', modelId: 'claude-haiku-5-5', timestamp: new Date() },
+            });
+            controller.enqueue({
+              type: 'finish',
+              finishReason: 'stop',
+              totalUsage: { inputTokens: 200, outputTokens: 10 },
+            });
+            controller.close();
+          },
+        }),
+      })),
+    } as unknown as HarnessAgent;
+
+    vi.spyOn(harnessService, 'createAgent').mockReturnValue(mockAgent);
+    vi.spyOn(harnessService, 'createOrResumeSession').mockResolvedValue(
+      mockSession as HarnessAgentSession,
+    );
+
+    const paddingText = 'x'.repeat(300 * 1024);
+    const largeRes = await fetch(`${baseUrl}/chats/${chat.id}/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        messages: [
+          {
+            id: 'u-large',
+            role: 'user',
+            parts: [{ type: 'text', text: paddingText }],
+          },
+        ],
+      }),
+    });
+
+    expect(largeRes.status).toBe(200);
+    expect(await largeRes.text()).toContain('LARGE_PAYLOAD_OK');
   });
 });

@@ -4,24 +4,33 @@ import type { TurnModelUsage, TurnUsage } from './types.js';
 export interface TokenCountInput {
   model: string;
   inputTokens: number;
+  /** 5-minute cache creation tokens (default TTL when 1h breakdown is absent). */
   cacheWriteTokens?: number;
+  /** Optional separate 1-hour cache creation tokens. */
+  cacheWrite1hTokens?: number;
   cacheReadTokens?: number;
   outputTokens: number;
 }
 
 const ONE_MILLION = 1_000_000;
 
-/** Computes USD cost for one model call using Anthropic's 4-tier token pricing. */
+/**
+ * Computes USD cost for one model call using Anthropic's public pricing tiers,
+ * including Haiku 5.5's >100k per-prompt long-context tier.
+ */
 export function calculateModelCostUsd(counts: TokenCountInput): number {
-  const rates = resolveModelPricing(counts.model);
   const input = Math.max(0, counts.inputTokens);
-  const cacheWrite = Math.max(0, counts.cacheWriteTokens ?? 0);
+  const cacheWrite5m = Math.max(0, counts.cacheWriteTokens ?? 0);
+  const cacheWrite1h = Math.max(0, counts.cacheWrite1hTokens ?? 0);
   const cacheRead = Math.max(0, counts.cacheReadTokens ?? 0);
   const output = Math.max(0, counts.outputTokens);
+  const promptTokens = input + cacheWrite5m + cacheWrite1h + cacheRead;
+  const rates = resolveModelPricing(counts.model, promptTokens);
 
   const raw =
     (input * rates.inputUsdPerMillion +
-      cacheWrite * rates.cacheWriteUsdPerMillion +
+      cacheWrite5m * rates.cacheWriteUsdPerMillion +
+      cacheWrite1h * rates.cacheWrite1hUsdPerMillion +
       cacheRead * rates.cacheReadUsdPerMillion +
       output * rates.outputUsdPerMillion) /
     ONE_MILLION;
@@ -31,11 +40,14 @@ export function calculateModelCostUsd(counts: TokenCountInput): number {
 
 /** Builds a normalized `TurnUsage` summary from raw token counts. */
 export function buildTurnUsage(counts: TokenCountInput): TurnUsage {
-  const rates = resolveModelPricing(counts.model);
   const inputTokens = Math.max(0, counts.inputTokens);
-  const cacheWriteTokens = Math.max(0, counts.cacheWriteTokens ?? 0);
+  const cacheWrite5m = Math.max(0, counts.cacheWriteTokens ?? 0);
+  const cacheWrite1h = Math.max(0, counts.cacheWrite1hTokens ?? 0);
+  const cacheWriteTokens = cacheWrite5m + cacheWrite1h;
   const cacheReadTokens = Math.max(0, counts.cacheReadTokens ?? 0);
   const outputTokens = Math.max(0, counts.outputTokens);
+  const promptTokens = inputTokens + cacheWriteTokens + cacheReadTokens;
+  const rates = resolveModelPricing(counts.model, promptTokens);
   const costUsd = calculateModelCostUsd(counts);
 
   const entry: TurnModelUsage = {

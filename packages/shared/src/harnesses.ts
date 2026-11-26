@@ -11,9 +11,11 @@ export interface ModelOption {
 export interface ModelPricingRates {
   /** USD per 1M uncached input tokens */
   inputUsdPerMillion: number;
-  /** USD per 1M cache creation (write) tokens */
+  /** USD per 1M 5-minute prompt cache creation (write) tokens */
   cacheWriteUsdPerMillion: number;
-  /** USD per 1M cache read tokens */
+  /** USD per 1M 1-hour prompt cache creation (write) tokens */
+  cacheWrite1hUsdPerMillion: number;
+  /** USD per 1M cache read (hit and refresh) tokens */
   cacheReadUsdPerMillion: number;
   /** USD per 1M output tokens */
   outputUsdPerMillion: number;
@@ -85,33 +87,64 @@ export const DEFAULT_HARNESS: HarnessId = 'claude-code';
 export const DEFAULT_MODEL = 'claude-haiku-5-5';
 
 const SONNET_RATES: ModelPricingRates = {
-  inputUsdPerMillion: 3,
-  cacheWriteUsdPerMillion: 3.75,
-  cacheReadUsdPerMillion: 0.3,
-  outputUsdPerMillion: 15,
+  inputUsdPerMillion: 2,
+  cacheWriteUsdPerMillion: 2.5,
+  cacheWrite1hUsdPerMillion: 4,
+  cacheReadUsdPerMillion: 0.1,
+  outputUsdPerMillion: 10,
   contextLimitTokens: 200_000,
 };
 
-const HAIKU_RATES: ModelPricingRates = {
-  inputUsdPerMillion: 1,
-  cacheWriteUsdPerMillion: 1.25,
-  cacheReadUsdPerMillion: 0.1,
-  outputUsdPerMillion: 5,
+const HAIKU_LONG_CONTEXT_THRESHOLD_TOKENS = 100_000;
+
+const HAIKU_STANDARD_RATES: ModelPricingRates = {
+  inputUsdPerMillion: 0.1,
+  cacheWriteUsdPerMillion: 0.125,
+  cacheWrite1hUsdPerMillion: 0.2,
+  cacheReadUsdPerMillion: 0.01,
+  outputUsdPerMillion: 0.5,
+  contextLimitTokens: 200_000,
+};
+
+const HAIKU_LONG_CONTEXT_RATES: ModelPricingRates = {
+  inputUsdPerMillion: 0.5,
+  cacheWriteUsdPerMillion: 0.625,
+  cacheWrite1hUsdPerMillion: 1,
+  cacheReadUsdPerMillion: 0.05,
+  outputUsdPerMillion: 2.5,
   contextLimitTokens: 200_000,
 };
 
 const OPUS_RATES: ModelPricingRates = {
-  inputUsdPerMillion: 5,
-  cacheWriteUsdPerMillion: 6.25,
-  cacheReadUsdPerMillion: 0.5,
-  outputUsdPerMillion: 25,
+  inputUsdPerMillion: 4,
+  cacheWriteUsdPerMillion: 5,
+  cacheWrite1hUsdPerMillion: 8,
+  cacheReadUsdPerMillion: 0.2,
+  outputUsdPerMillion: 20,
   contextLimitTokens: 200_000,
 };
 
-export function resolveModelPricing(modelId: string): ModelPricingRates {
+const FABLE_RATES: ModelPricingRates = {
+  inputUsdPerMillion: 8,
+  cacheWriteUsdPerMillion: 10,
+  cacheWrite1hUsdPerMillion: 16,
+  cacheReadUsdPerMillion: 0.2,
+  outputUsdPerMillion: 40,
+  contextLimitTokens: 200_000,
+};
+
+export function resolveModelPricing(
+  modelId: string,
+  promptTokens = 0,
+): ModelPricingRates {
   const lower = modelId.toLowerCase();
-  if (lower.includes('haiku')) return HAIKU_RATES;
+  if (lower.includes('haiku')) {
+    return promptTokens > HAIKU_LONG_CONTEXT_THRESHOLD_TOKENS
+      ? HAIKU_LONG_CONTEXT_RATES
+      : HAIKU_STANDARD_RATES;
+  }
   if (lower.includes('opus')) return OPUS_RATES;
+  if (lower.includes('fable')) return FABLE_RATES;
   return SONNET_RATES;
 }
 

@@ -44,4 +44,41 @@ describe('App 3-pane layout shell', () => {
     expect(html).toContain('Create a new project');
     expect(html).toContain('No conversations yet');
   });
+
+  it('renders header total conversation cost pill when active chat has recorded usage cost', () => {
+    const queryClient = createAppQueryClient();
+    const activeChat: ChatSummaryDto = {
+      id: '33333333-3333-4333-8333-333333333333',
+      title: 'Cost Header Chat',
+      defaultHarness: DEFAULT_HARNESS,
+      defaultModel: DEFAULT_MODEL,
+      sandboxStatus: 'ready',
+      previewPort: 8080,
+      activeTurnId: null,
+      activeStreamId: null,
+      activeTurnStatus: null,
+      totalCostUsd: 0.084,
+      createdAt: '2026-11-26T12:00:00.000Z',
+      updatedAt: '2026-11-26T12:01:00.000Z',
+    };
+
+    queryClient.setQueryData<ChatSummaryDto[]>(queryKeys.chats, [activeChat]);
+    queryClient.setQueryData(queryKeys.harnesses, {
+      configured: true,
+      defaultHarness: DEFAULT_HARNESS,
+      defaultModel: DEFAULT_MODEL,
+      harnesses: [],
+    });
+    queryClient.setQueryData(queryKeys.chatDetail(activeChat.id), {
+      chat: activeChat,
+      sandbox: null,
+      activeTurn: null,
+      messages: [],
+    });
+
+    const html = renderToStaticMarkup(<App queryClient={queryClient} />);
+
+    expect(html).toContain('Cost Header Chat');
+    expect(html).toContain('$0.08');
+  });
 });

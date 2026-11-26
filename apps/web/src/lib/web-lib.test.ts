@@ -154,5 +154,12 @@ describe('sanitizeUserError transient backend HTTP and network errors', () => {
 
     const networkMsg = sanitizeUserError('Failed to fetch');
     expect(networkMsg).toContain('temporary issue');
+
+    const payloadMsg = sanitizeUserError(
+      '{"statusCode":413,"message":"request entity too large"}',
+    );
+    expect(payloadMsg).not.toContain('413');
+    expect(payloadMsg).not.toContain('{');
+    expect(payloadMsg).toContain('too large');
   });
 });

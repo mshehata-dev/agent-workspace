@@ -5,6 +5,7 @@ import type { MessageRow } from '../database/schema.js';
 import { prepareHarnessUserPrompt } from './turn-attachment.helper.js';
 import {
   buildNormalizedTurnUsage,
+  buildNormalizedTurnUsageFromSteps,
   buildPriorContextSummary,
   computeResumedPauseDurationMs,
   deriveAutoChatTitle,
@@ -64,7 +65,7 @@ describe('Turn pure helpers (turn-utils & attachments)', () => {
 
   it('computes 4-tier USD cost and merges pause/continue usage segments', () => {
     const seg1 = buildNormalizedTurnUsage('claude-sonnet-5-5', {
-      inputTokens: 100_000,
+      inputTokens: 170_000,
       outputTokens: 10_000,
       inputTokenDetails: {
         noCacheTokens: 100_000,
@@ -78,15 +79,37 @@ describe('Turn pure helpers (turn-utils & attachments)', () => {
       totalTokens: 180_000,
     });
     expect(seg1).not.toBeNull();
-    // 0.1*3 + 0.02*3.75 + 0.05*0.3 + 0.01*15 = 0.3 + 0.075 + 0.015 + 0.15 = 0.54
-    expect(seg1?.costUsd).toBe(0.54);
+    expect(seg1?.inputTokens).toBe(100_000);
+    expect(seg1?.contextUsedTokens).toBe(180_000);
+    // 0.1*2 + 0.02*2.5 + 0.05*0.1 + 0.01*10 = 0.2 + 0.05 + 0.005 + 0.1 = 0.355
+    expect(seg1?.costUsd).toBe(0.355);
+
+    // Falls back to subtracting cacheRead/cacheWrite from total inputTokens when noCacheTokens is absent
+    const haikuWithCache = buildNormalizedTurnUsage('claude-haiku-5-5', {
+      inputTokens: 52_475,
+      outputTokens: 1_173,
+      inputTokenDetails: {
+        noCacheTokens: undefined,
+        cacheReadTokens: 43_878,
+        cacheWriteTokens: 8_593,
+      },
+      outputTokenDetails: {
+        textTokens: 1_173,
+        reasoningTokens: undefined,
+      },
+      totalTokens: 53_648,
+    });
+    expect(haikuWithCache?.inputTokens).toBe(4);
+    expect(haikuWithCache?.contextUsedTokens).toBe(53_648);
+    // Prompt = 52,475 <= 100k -> (4*0.1 + 8593*0.125 + 43878*0.01 + 1173*0.5) / 1e6 = 0.002099805 -> 0.0021
+    expect(haikuWithCache?.costUsd).toBe(0.0021);
 
     const seg2: TurnUsage = {
       inputTokens: 50_000,
       cacheWriteTokens: 0,
       cacheReadTokens: 100_000,
       outputTokens: 5_000,
-      costUsd: 0.255,
+      costUsd: 0.16,
       contextUsedTokens: 155_000,
       contextLimitTokens: 200_000,
       byModel: [
@@ -96,7 +119,7 @@ describe('Turn pure helpers (turn-utils & attachments)', () => {
           cacheWriteTokens: 0,
           cacheReadTokens: 100_000,
           outputTokens: 5_000,
-          costUsd: 0.255,
+          costUsd: 0.16,
         },
       ],
     };
@@ -104,9 +127,100 @@ describe('Turn pure helpers (turn-utils & attachments)', () => {
     const merged = mergeTurnUsage(seg1, seg2, 'claude-sonnet-5-5');
     expect(merged?.inputTokens).toBe(150_000);
     expect(merged?.cacheReadTokens).toBe(150_000);
-    expect(merged?.costUsd).toBe(0.795);
+    expect(merged?.costUsd).toBe(0.515);
     expect(merged?.byModel).toHaveLength(1);
-    expect(merged?.byModel?.[0]?.costUsd).toBe(0.795);
+    expect(merged?.byModel?.[0]?.costUsd).toBe(0.515);
+  });
+
+  it('prices multi-step Haiku turns per step so cumulative prompts under 100k stay in standard tier', () => {
+    const usage = buildNormalizedTurnUsageFromSteps(
+      'claude-haiku-5-5',
+      {
+        inputTokens: 133_500,
+        outputTokens: 2_000,
+        inputTokenDetails: {
+          noCacheTokens: 2_000,
+          cacheWriteTokens: 46_000,
+          cacheReadTokens: 85_500,
+        },
+        outputTokenDetails: { textTokens: 2_000, reasoningTokens: 0 },
+        totalTokens: 135_500,
+      },
+      [
+        {
+          usage: {
+            inputTokens: 40_000,
+            outputTokens: 500,
+            inputTokenDetails: {
+              noCacheTokens: 1_000,
+              cacheWriteTokens: 39_000,
+              cacheReadTokens: 0,
+            },
+            outputTokenDetails: { textTokens: 500, reasoningTokens: 0 },
+            totalTokens: 40_500,
+          },
+        },
+        {
+          usage: {
+            inputTokens: 45_500,
+            outputTokens: 500,
+            inputTokenDetails: {
+              noCacheTokens: 500,
+              cacheWriteTokens: 5_000,
+              cacheReadTokens: 40_000,
+            },
+            outputTokenDetails: { textTokens: 500, reasoningTokens: 0 },
+            totalTokens: 46_000,
+          },
+        },
+        {
+          usage: {
+            inputTokens: 48_000,
+            outputTokens: 1_000,
+            inputTokenDetails: {
+              noCacheTokens: 500,
+              cacheWriteTokens: 2_000,
+              cacheReadTokens: 45_500,
+            },
+            outputTokenDetails: { textTokens: 1_000, reasoningTokens: 0 },
+            totalTokens: 49_000,
+          },
+        },
+      ],
+    );
+
+    // Step 1: 0.005225 + Step 2: 0.001325 + Step 3: 0.001255 = $0.007805
+    expect(usage?.costUsd).toBe(0.007805);
+    expect(usage?.contextUsedTokens).toBe(49_000);
+    expect(usage?.inputTokens).toBe(2_000);
+    expect(usage?.cacheWriteTokens).toBe(46_000);
+    expect(usage?.cacheReadTokens).toBe(85_500);
+
+    // Zero-token inferred step still falls back to totalUsage cleanly
+    const fallbackUsage = buildNormalizedTurnUsageFromSteps(
+      'claude-haiku-5-5',
+      {
+        inputTokens: 100_000,
+        outputTokens: 10_000,
+        inputTokenDetails: {
+          noCacheTokens: 100_000,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+        },
+        outputTokenDetails: { textTokens: 10_000, reasoningTokens: 0 },
+        totalTokens: 110_000,
+      },
+      [{
+        usage: {
+          inputTokens: 0,
+          outputTokens: 0,
+          inputTokenDetails: { noCacheTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+          outputTokenDetails: { textTokens: 0, reasoningTokens: 0 },
+          totalTokens: 0,
+        },
+      }],
+    );
+    expect(fallbackUsage?.costUsd).toBe(0.015);
   });
 
   it('computes accumulated WAITING_FOR_USER pause durations cleanly', () => {
