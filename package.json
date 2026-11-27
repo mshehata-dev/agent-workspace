@@ -9,6 +9,8 @@
   "scripts": {
     "docker:up": "docker compose up -d",
     "docker:down": "docker compose down",
+    "docker:prod": "docker compose -f docker-compose.prod.yml up -d --build",
+    "docker:prod:down": "docker compose -f docker-compose.prod.yml down",
     "sandbox:build": "docker build -t agent-workspace-sandbox:latest -f docker/sandbox/Dockerfile .",
     "dev": "concurrently -n api,web -c cyan,green \"pnpm --filter @agent-workspace/api dev\" \"pnpm --filter @agent-workspace/web dev\"",
     "build": "pnpm -r --if-present build",

@@ -1,0 +1,13 @@
+.git
+.env
+.env.*
+!.env.example
+node_modules
+**/node_modules
+**/dist
+**/.turbo
+coverage
+*.log
+.DS_Store
+apps/web/public/mockServiceWorker.js
+Agent-Workspace-Take-Home.pdf
