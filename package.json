@@ -19,7 +19,8 @@
     "test:watch": "vitest",
     "db:generate": "pnpm --filter @agent-workspace/api db:generate",
     "db:migrate": "pnpm --filter @agent-workspace/api db:migrate",
-    "db:push": "pnpm --filter @agent-workspace/api db:push"
+    "db:push": "pnpm --filter @agent-workspace/api db:push",
+    "bench:sandbox": "pnpm --filter @agent-workspace/api bench:sandbox"
   },
   "devDependencies": {
     "concurrently": "10.0.7",

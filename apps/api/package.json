@@ -10,7 +10,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
-    "db:push": "drizzle-kit push"
+    "db:push": "drizzle-kit push",
+    "bench:sandbox": "node scripts/bench-sandbox.mjs"
   },
   "dependencies": {
     "@agent-workspace/shared": "workspace:*",

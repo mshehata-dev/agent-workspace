@@ -8,8 +8,8 @@ This document defines the baseline architecture and planned stretch extensions t
 
 ## 1. System Design Goals & Guardrails
 
-- **Control & Streaming (`[Baseline]`):** Multi-chat workspaces backed by PostgreSQL; resilient SSE streaming (`useChat`) with Redis stream resumption across browser reloads; clean mid-tool stop; inline `askUserQuestions` pause/continuation; attachment uploads; live app preview + read-only file explorer.
-- **Hardening & Observability (`[Stretch]`):** Control-plane Credential Broker keeping real LLM keys outside containers, per-turn active work duration (excluding question pauses), Anthropic 4-tier token/cost accounting (`input`, `cache_write`, `cache_read`, `output`), warm pool / idle stop, and an `/ops` live sandbox view.
+- **Control & Streaming (`[Baseline]`):** Multi-chat workspaces backed by PostgreSQL; resilient SSE streaming (`useChat`) with Redis stream resumption across browser reloads; clean mid-tool stop; inline `askUserQuestions` pause/continuation; attachment uploads; smart preview (`live` / `static` / `document`) + read-only file explorer.
+- **Hardening & Observability (`[Stretch]`):** Prebuilt + pre-baked warm sandbox pool, net active work duration (excluding question pauses), per-step Anthropic token/cost accounting, capability-dropped containers (`no_new_privileges`), and centralized host credential config (`HarnessAuthService`).
 - **Execution Isolation:** Untrusted code executes inside a per-chat non-root Docker container (`node`) with dropped capabilities and strict `/workspace` containment.
 - **Durability Over Process Memory:** Messages, turn states, and suspended harness resume coordinates persist in PostgreSQL so API restarts or browser reloads never orphan active work.
 
@@ -31,8 +31,8 @@ High-level view showing who uses Agent Workspace and which external systems cros
 |  Manages chat state, sandbox lifecycle, agent streams, & app preview  |
 +------------------+----------------------------------+-----------------+
                    |                                  |
-     HTTPS API     | (Real API keys                   | Docker Engine API
-     (Messages)    |  never cross into containers)    | (Container lifecycle)
+     HTTPS API     | (Messages + auth                 | Docker Engine API
+     (Messages)    |  configured via host)            | (Container lifecycle)
                    v                                  v
 +----------------------------------+    +-------------------------------+
 |  [External System] Anthropic API |    |  [External System] Docker Host|
@@ -40,7 +40,7 @@ High-level view showing who uses Agent Workspace and which external systems cros
 +----------------------------------+    +-------------------------------+
 ```
 
-- **Boundary Rule:** User prompts and generated code execute inside sandboxed containers managed via Docker; upstream LLM credentials belong strictly inside the Agent Workspace boundary (`Control Plane`), never inside untrusted sandbox environments.
+- **Boundary Rule:** User prompts and generated code execute inside isolated non-root sandbox containers; upstream `ANTHROPIC_API_KEY` stays strictly in host runtime configuration (`.env`), never committed to Git, baked into Docker images, or written to `/workspace` files. (Host-side `/api/llm-proxy` brokering is documented as a future hardening step.)
 
 ---
 
@@ -58,7 +58,7 @@ Deployable runtime and storage containers inside Agent Workspace and how data fl
                       v                                 v
 +-------------------------------------------------------------------------+
 | [Container: NestJS Control Plane API (:3005, Node 24)]                  |
-| Auth/Broker boundary, Turn orchestration, Sandbox manager, Proxy        |
+| HarnessAuth, Turn orchestration, Sandbox manager, Preview proxy        |
 +---+--------------------+----------------------+--------------------+----+
     |                    |                      |                    |
     | Drizzle SQL        | RESP (Pub/Sub)       | HTTP (:8090)       | HTTP/WS
@@ -67,7 +67,7 @@ Deployable runtime and storage containers inside Agent Workspace and how data fl
 +-------------+   +---------------+   +--------------------+         |
 | [Database]  |   | [Stream Store]|   | [OpenSandbox Srv]  |         |
 | PostgreSQL  |   | Redis 7       |   | Docker orchestrator|         |
-| chats,msgs, |   | resumable-    |   | + egress control   |         |
+| chats,msgs, |   | resumable-    |   | + container policy |         |
 | turns,sbx   |   | stream buffer |   +---------+----------+         |
 +-------------+   +---------------+             |                    |
                                       Spawns 1  |                    |
@@ -76,14 +76,13 @@ Deployable runtime and storage containers inside Agent Workspace and how data fl
 | [Container: Per-Chat Sandbox Docker Container (non-root user `node`)]   |
 |  · @ai-sdk/harness Bridge (:4000) -> CLI Agents + /workspace files      |
 |  · User App Dev Server (:8080)    <- Proxied live into Preview <iframe> |
-|  · Egress Policy [Stretch]: allow host.docker.internal:3005, deny 0/0   |
 +-------------------------------------------------------------------------+
 ```
 
 | C4 Container | Technology | Responsibility |
 |---|---|---|
 | **Web SPA** | React 19, Vite, Tailwind v4, `@ai-sdk/react` | Thin reactive client (`useChat`), pane state, file viewer, same-site preview `<iframe>`. |
-| **Control Plane API** | NestJS, TypeScript ESM, Drizzle | Single authoritative owner of state, locks, SSE piping, preview proxying, and credential brokering. |
+| **Control Plane API** | NestJS, TypeScript ESM, Drizzle | Single authoritative owner of state, locks, SSE piping, preview proxying, and auth config. |
 | **Relational Store** | PostgreSQL 16 | Durable source of truth for chats, `UIMessage` parts, turn telemetry, and sandbox coordinates. |
 | **Stream Store** | Redis 7 + `resumable-stream` | Buffers live SSE chunks so browser refreshes mid-answer reconnect cleanly. |
 | **Sandbox Orchestrator** | OpenSandbox Server (`docker`) | Provisions isolated containers (`node`, Node 24, `pnpm`, CLIs) with capability drops & PID limits. |
@@ -115,14 +114,14 @@ Zooming inside the NestJS Control Plane and its direct interaction with the Sand
 |  | Drizzle ORM + PG   |               | (Redis pipe)  |   v             v        |
 |  +--------------------+               +---------------+ +------------+ +-------+ |
 |                                                         | SandboxMgr | |Harness| |
-|  +----------------------------------------------------+ | OpenSandbox| |Auth + | |
-|  |           PreviewProxyService                      | | Adapter    | |Broker | |
-|  | Referer + aw_preview_chat cookie, Host=localhost   | +-----+------+ +---+---+ |
-|  +-------------------------+--------------------------+       |            ^     |
-+----------------------------|----------------------------------|------------|-----+
-                             | HTTP/WS (:8080)                  | Execd      |
-                             | (`Host: localhost`)              | (:4000)    | :3005
-                             v                                  v            |
+|  +----------------------------------------------------+ | OpenSandbox| |Auth   | |
+|  |           PreviewProxyService                      | | Adapter    | |Service| |
+|  | Referer + aw_preview_chat cookie, Host=localhost   | +-----+------+ +-------+ |
+|  +-------------------------+--------------------------+       |                  |
++----------------------------|----------------------------------|------------------+
+                             | HTTP/WS (:8080)                  | Execd / Bridge
+                             | (`Host: localhost`)              | (:4000)
+                             v                                  v
                +---------------------------------------------------------------+
                | OpenSandbox Container: Dev Server (:8080) + Bridge (:4000)    |
                +---------------------------------------------------------------+
@@ -131,15 +130,15 @@ Zooming inside the NestJS Control Plane and its direct interaction with the Sand
 ### 4.1 Relational Data Model (PostgreSQL + Drizzle)
 - **`chats`**: Chat metadata (`id`, `title`, `defaultHarness`, `defaultModel`, timestamps).
 - **`messages`**: Ordered AI SDK `UIMessage` rows (`id`, `chatId`, `turnId`, `role`, `parts` JSONB, `metadata` JSONB). Preserves `text`, `reasoning`, `file`, and `tool-*` UI parts intact across reloads.
-- **`turns`**: Execution audit & telemetry (`id`, `chatId`, `harness`, `model`, `status`, `activeStreamId`, `pendingQuestionJson`, `startedAt`, `pausedAt`, `pausedDurationMs`, `endedAt`, `usageJson`, `errorMessage`). Separating `turns` from `messages` tracks active work duration (`(endedAt - startedAt) - pausedDurationMs`, excluding pause time) and reserves `[Stretch]` 4-tier Anthropic pricing fields (`inputTokens`, `cacheWriteTokens`, `cacheReadTokens`, `outputTokens`, `costUsd`, `byModel`).
+- **`turns`**: Execution audit & telemetry (`id`, `chatId`, `harness`, `model`, `status`, `activeStreamId`, `pendingQuestionJson`, `startedAt`, `pausedAt`, `pausedDurationMs`, `endedAt`, `usageJson`, `errorMessage`). Separating `turns` from `messages` tracks active work duration (`(endedAt - startedAt) - pausedDurationMs`, excluding pause time) and stores 4-tier Anthropic pricing fields (`inputTokens`, `cacheWriteTokens`, `cacheReadTokens`, `outputTokens`, `costUsd`, `byModel`).
 - **`sandboxes`**: 1:1 per-chat environment record (`chatId` PK, `containerId`, `status`: `'idle' | 'warm' | 'creating' | 'ready' | 'stopping' | 'stopped' | 'error'`, `previewPort`, `agentSessionId`, `harnessResumeState` JSONB discriminated by `harnessId`, `snapshotKey`, `errorMessage`, `lastActiveAt`).
 
 ### 4.2 Core API & Module Surface
 - **Chats (`ChatsController`):** `GET /api/chats`, `POST /api/chats`, `GET /api/chats/:id`, `PATCH /api/chats/:id`, `DELETE /api/chats/:id`.
 - **Turns & Streams (`TurnsController` / `StreamsController`):** `POST /api/chats/:id/messages`, `POST /api/chats/:id/stop`, `POST /api/chats/:id/answer`, `GET /api/chats/:id/stream`.
-- **Sandboxes & Files (`SandboxesController`):** `GET /api/chats/:id/sandbox?verify=true|false`, `POST /api/chats/:id/sandbox/recreate`, `GET /api/chats/:id/files`, `GET /api/chats/:id/files/content?path=...`.
-- **Preview Proxy:** `ALL /api/preview/:chatId/*` + root-asset middleware on `:3005` + HTTP `upgrade` WebSocket proxy.
-- **Health & Planned Stretch Routes:** `GET /api/health`, `GET /api/harnesses`, `[Stretch] GET /api/ops/sandboxes`, `[Stretch] ALL /api/llm-proxy/:token/*`.
+- **Sandboxes & Files (`SandboxesController`):** `GET /api/chats/:id/sandbox`, `POST /api/chats/:id/sandbox/reset`, `GET /api/chats/:id/files`, `GET /api/chats/:id/files/content?path=...`, `GET /api/chats/:id/preview-status`, `GET /api/sandboxes/pool`.
+- **Preview Proxy:** `ALL /api/chats/:chatId/preview/*` + root-asset middleware on `:3005` + HTTP `upgrade` WebSocket proxy.
+- **Health & Stretch Hooks:** `GET /api/health`, `GET /api/harnesses`, `[Planned] GET /api/ops/sandboxes`, `[Planned] ALL /api/llm-proxy/:token/*`.
 
 ### 4.3 Turn State Machine & Edge-Case Invariants
 
@@ -176,23 +175,23 @@ Zooming inside the NestJS Control Plane and its direct interaction with the Sand
 8. **Sandbox Crash Detection & Context Recovery:** `?verify=true` transitions dead containers explicitly to `error` (`Needs reset`); recreating cleans stale session IDs and injects a bounded conversation summary (`buildPriorContextSummary`) on the next turn.
 
 ### 4.4 Preview Proxy Design & Known Trade-offs
-1. **Host Normalization:** Docker Desktop routes OpenSandbox ports via `host.docker.internal`; Vite rejects non-`localhost` `Host` headers. The proxy sets `changeOrigin: false` and normalizes `Host` (and WS `Origin`) to `localhost:<port>`.
-2. **Same-Site Framing:** Dev previews resolve to `http://<window.location.hostname>:3005/api/preview/:chatId/` (`localhost:5173` → `localhost:3005`), keeping `SameSite=Lax` cookies working inside `<iframe>` in Incognito browsers.
-3. **Single-Host Multi-Tab Trade-off:** Nested root-relative imports (`/src/App.tsx`) lacking `/api/preview/:chatId/` in `Referer` resolve via the `aw_preview_chat` cookie (`Path=/`). On a single host `:3005`, concurrent previews in separate tabs overwrite that cookie—a conscious local-dev trade-off whose cloud/production fix is wildcard subdomain isolation (`<chatId>.preview.<domain>`).
-4. **Theme-Synced Waiting Card:** When port `8080` is not listening, iframe document navigations return a styled theme-synced waiting card instead of raw `502` JSON.
+1. **Host Normalization:** Docker Desktop routes OpenSandbox ports via `host.docker.internal`; Vite rejects non-`localhost` `Host` headers. The proxy calls `getDirectPortEndpoint()`, sets `changeOrigin: false`, and normalizes `Host` (and WS `Origin`) to `localhost:<port>`.
+2. **Same-Site Framing:** Dev and Nginx-proxied previews resolve to `http://<window.location.hostname>:3005/api/chats/:chatId/preview/` (`localhost:5173` → `localhost:3005`), keeping `SameSite=Lax` cookies working inside `<iframe>` in Incognito browsers.
+3. **Single-Host Multi-Tab Trade-off:** Nested root-relative imports (`/src/App.tsx`) lacking `/api/chats/:chatId/preview/` in `Referer` resolve via the `aw_preview_chat` cookie (`Path=/`). On a single host `:3005`, concurrent previews in separate tabs overwrite that cookie—a conscious local-dev trade-off whose cloud/production fix is wildcard subdomain isolation (`<chatId>.preview.<domain>`).
+4. **Smart Preview Modes & Waiting Card:** `WorkspacePanel` resolves `live` (`:8080` dev server), `static` (`index.html`), or non-web `document` previews via `GET /api/chats/:id/preview-status` and file-tree inspection; when port `8080` is not listening on a web project, iframe navigations return a styled theme-synced waiting card instead of raw `502` JSON.
 
 ---
 
-## 5. Stretch Extensibility Seams & Verification Strategy
+## 5. Stretch Capabilities Status & Extensibility Seams
 
-| Planned `[Stretch]` Capability | Prepared C4 Seam |
+| Stretch Capability | Status & Concrete Implementation / Seam |
 |---|---|
-| **Keys Never Enter Sandbox (`★★★`)** | `HarnessAuthService` swaps env keys for `/api/llm-proxy/:scopedToken` + OpenSandbox `[egress]` allowlisting `host.docker.internal:3005` and denying `0.0.0.0/0`. |
-| **Fast First Reply (`★★★`)** | `SandboxStatus` `'warm'` + `SandboxManager.acquire()` allow pre-warmed pool allocation and typing pre-warm. |
-| **Idle Stop & Seamless Resume (`★★★`)** | `sandboxes.lastActiveAt` and `snapshotKey` support idle sweeps and S3/MinIO workspace restore without schema changes. |
-| **Tokens, Cost & Active Timer (`★★` + `★`)** | `turns` timestamps (`pausedDurationMs`) and 4-tier `usageJson` compute net work time and exact Anthropic model cost. |
-| **3+ Harnesses Mid-Project (`★★`)** | `HARNESS_CATALOG` + `harnessId`-keyed `harnessResumeState` let users switch harnesses while keeping `/workspace`. |
-| **Ops Admin View (`★`)** | Control-plane tables already expose status, age, active turn, and usage cost for `/ops`. |
-| **Multi-Replica Scaling (`★★`)** | In-memory maps (`activeTurnsByChat`, `activeSessions`) stay isolated inside two services; multi-replica deployment externalizes aborts to Redis Pub/Sub and preview routing to subdomains. |
+| **Keys Never Enter Sandbox (`★★★`)** | `[Cut / Future Seam]` `HarnessAuthService` keeps keys out of Git, images, and `/workspace`; capability drops + `no_new_privileges` active; host `/api/llm-proxy/:token` + default-deny `networkPolicy` deferred. |
+| **Fast First Reply (`★★★`)** | `[Done — Core]` Prebuilt `docker/sandbox/Dockerfile` + pre-baked harness bridges (`prebake-harnesses.mjs`) + warm standby pool (`SandboxManager`, `SANDBOX_WARM_POOL_SIZE=1`) claiming in `~12 ms`. |
+| **Idle Stop & Seamless Resume (`★★★`)** | `[Deferred — Schema Ready]` `sandboxes.lastActiveAt` and `snapshotKey` columns support idle sweeps and S3/MinIO restore without schema changes. |
+| **Tokens, Cost & Active Timer (`★★` + `★`)** | `[Done]` `turns` timestamps (`pausedDurationMs`), per-step usage normalization (`noCacheTokens` + tiered Haiku `<=100k` / `>100k` pricing), per-turn hover breakdown, and header chat cost pill. |
+| **3+ Harnesses Mid-Project (`★★`)** | `[2 Harnesses]` `claude-code` and `opencode` share `workDir: '.'` via `HARNESS_CATALOG`; schema supports adding additional adapters cleanly. |
+| **Ops Admin View (`★`)** | `[Deferred]` Control-plane tables already expose status, age, active turn, and usage cost if an `/ops` view is added later. |
+| **Multi-Replica Scaling (`★★`)** | `[Documented]` Single-replica in-memory maps (`activeExecutions`, `activeSessions`) stay isolated inside two services; multi-replica deployment externalizes aborts to Redis Pub/Sub and preview routing to subdomains. |
 
-**Verification Alongside Every Commit (`vitest` + Playwright):** Every stage ships with targeted unit and NestJS integration tests covering `409` turn locks, `DELETE` fencing, mid-tool stop cleanup, question timing exclusion, proxy resolution, and end-to-end live browser checks.
+**Verification (`Vitest` + Production Docker Compose):** Automated unit and Postgres/Redis integration tests cover `409` turn locks, `DELETE` fencing, mid-tool stop cleanup, question pause/resumption & duration exclusion, 4-tier pricing, proxy routing, and React UI flows (`23` test files, `99` tests), alongside `docker-compose.prod.yml` for one-command clean-machine builds.
