@@ -23,6 +23,7 @@ import {
   FileText,
   FolderSearch,
   Globe,
+  MessageCircleQuestion,
   Paperclip,
   PenLine,
   Sparkles,
@@ -50,6 +51,7 @@ import {
   PromptInputBody,
   PromptInputFooter,
   PromptInputHeader,
+  PromptInputProvider,
   PromptInputSelect,
   PromptInputSelectContent,
   PromptInputSelectItem,
@@ -59,6 +61,7 @@ import {
   PromptInputTextarea,
   PromptInputTools,
   usePromptInputAttachments,
+  usePromptInputController,
   type PromptInputMessage,
 } from '@/components/ai-elements/prompt-input';
 import {
@@ -100,10 +103,29 @@ interface ChatPaneProps {
   onHarnessSettingsChange: (harness: HarnessId, model: string) => Promise<void> | void;
 }
 
-const STARTER_PROMPTS = [
-  'Create a sleek landing page with a dark mode toggle',
-  'Build an interactive task tracker with filters',
-  'Summarize the files in this project',
+export interface StarterPromptSuggestion {
+  label: string;
+  prompt: string;
+  interactive?: boolean;
+}
+
+export const STARTER_PROMPTS: StarterPromptSuggestion[] = [
+  {
+    label: 'Landing page with dark mode',
+    prompt:
+      'Create a sleek landing page with a dark mode toggle, responsive sections, and live preview.',
+  },
+  {
+    label: 'Interactive task tracker',
+    prompt:
+      'Build an interactive task tracker with status filters, priority badges, and live preview.',
+  },
+  {
+    label: 'Guided app (asks you first)',
+    prompt:
+      'I want to build a custom web app. Before writing any code, ask me 2 short clarifying questions using askUserQuestions about the visual theme and key features I want, wait for my answers, and then build and run it.',
+    interactive: true,
+  },
 ];
 
 interface ExtractedTurnTelemetry {
@@ -537,7 +559,15 @@ const MemoizedMessageRow = memo(
 
 MemoizedMessageRow.displayName = 'MemoizedMessageRow';
 
-export function ChatPane({
+export function ChatPane(props: ChatPaneProps) {
+  return (
+    <PromptInputProvider>
+      <ChatPaneInner {...props} />
+    </PromptInputProvider>
+  );
+}
+
+function ChatPaneInner({
   chat,
   sandbox,
   activeTurn,
@@ -547,6 +577,8 @@ export function ChatPane({
   onToolActivity,
   onHarnessSettingsChange,
 }: ChatPaneProps) {
+  const promptController = usePromptInputController();
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
   const [harness, setHarness] = useState<HarnessId>(chat.defaultHarness);
   const [model, setModel] = useState<string>(chat.defaultModel);
   const [stopping, setStopping] = useState(false);
@@ -569,6 +601,7 @@ export function ChatPane({
   useEffect(() => {
     setHarness(chat.defaultHarness);
     setModel(chat.defaultModel);
+    promptController.textInput.clear();
     latestSelectionRef.current = {
       harness: chat.defaultHarness,
       model: chat.defaultModel,
@@ -723,24 +756,20 @@ export function ChatPane({
     }
   };
 
-  const handleQuickPrompt = (promptText: string) => {
+  const handleSelectStarterPrompt = (promptText: string) => {
     if (!apiConfigured || canStopTurn || stopping || submittingRef.current) return;
-    submittingRef.current = true;
     setComposerError(null);
     if (error) clearError();
-    pendingRollbackRef.current = messagesRef.current;
-    void sendMessage(
-      { text: promptText },
-      { body: { ...latestSelectionRef.current } },
-    )
-      .catch(() => {
-        const snapshot = pendingRollbackRef.current;
-        pendingRollbackRef.current = null;
-        if (snapshot) setMessages(snapshot);
-      })
-      .finally(() => {
-        submittingRef.current = false;
+    promptController.textInput.setInput(promptText);
+    if (typeof window !== 'undefined') {
+      window.requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (!el) return;
+        el.focus();
+        const end = el.value.length;
+        el.setSelectionRange(end, end);
       });
+    }
   };
 
   const handleStop = async () => {
@@ -809,12 +838,19 @@ export function ChatPane({
                 <div className="mt-2 flex max-w-lg flex-wrap justify-center gap-2">
                   {STARTER_PROMPTS.map((suggestion) => (
                     <button
-                      key={suggestion}
+                      key={suggestion.label}
                       type="button"
-                      onClick={() => handleQuickPrompt(suggestion)}
-                      className="inline-flex items-center rounded-full border border-border bg-card px-3.5 py-1.5 text-xs font-medium text-foreground/85 shadow-xs transition-all hover:border-primary/40 hover:bg-accent hover:text-foreground"
+                      title={suggestion.prompt}
+                      onClick={() => handleSelectStarterPrompt(suggestion.prompt)}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3.5 py-1.5 text-xs font-medium text-foreground/85 shadow-xs transition-all hover:border-primary/40 hover:bg-accent hover:text-foreground"
                     >
-                      {suggestion}
+                      {suggestion.interactive && (
+                        <MessageCircleQuestion
+                          className="size-3.5 shrink-0 text-primary"
+                          aria-hidden="true"
+                        />
+                      )}
+                      <span>{suggestion.label}</span>
                     </button>
                   ))}
                 </div>
@@ -917,6 +953,7 @@ export function ChatPane({
 
             <PromptInputBody>
               <PromptInputTextarea
+                ref={textareaRef}
                 disabled={!apiConfigured || canStopTurn || stopping}
                 placeholder={
                   !apiConfigured

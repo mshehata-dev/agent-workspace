@@ -3,7 +3,7 @@ import type { UIMessage } from 'ai';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import { TooltipProvider } from '@/components/ui/tooltip';
-import { ChatPane, TurnUsageBreakdownCard } from './ChatPane';
+import { ChatPane, STARTER_PROMPTS, TurnUsageBreakdownCard } from './ChatPane';
 
 const sampleChat: ChatDetailDto['chat'] = {
   id: '11111111-1111-4111-8111-111111111111',
@@ -38,8 +38,14 @@ describe('ChatPane', () => {
     );
 
     expect(html).toContain('What would you like to build?');
-    expect(html).toContain('Create a sleek landing page');
+    expect(html).toContain('Landing page with dark mode');
+    expect(html).toContain('Interactive task tracker');
+    expect(html).toContain('Guided app (asks you first)');
     expect(html).toContain('pb-12');
+
+    const interactiveStarter = STARTER_PROMPTS.find((item) => item.interactive);
+    expect(interactiveStarter?.prompt).toContain('askUserQuestions');
+    expect(interactiveStarter?.label.length).toBeLessThan(interactiveStarter!.prompt.length);
   });
 
   it('renders turn telemetry, non-spinning stopped tools, and WAITING_FOR_USER banner', () => {
