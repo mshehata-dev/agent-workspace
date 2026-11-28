@@ -40,6 +40,11 @@ import { ChatPane } from '@/components/ChatPane';
 import { ChatSidebar } from '@/components/ChatSidebar';
 import { WorkspacePanel } from '@/components/WorkspacePanel';
 import {
+  ChatsProvider,
+  persistActiveChatId,
+  useChats,
+} from '@/contexts/ChatsContext';
+import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
@@ -61,7 +66,6 @@ import {
   resolveWorkspacePreviewMode,
 } from '@/lib/workspace-preview';
 
-const ACTIVE_CHAT_STORAGE_KEY = 'agent-workspace:active-chat-id';
 const SIDEBAR_WIDTH_STORAGE_KEY = 'agent-workspace:sidebar-width';
 const WORKSPACE_WIDTH_STORAGE_KEY = 'agent-workspace:workspace-width';
 
@@ -92,34 +96,6 @@ function readInitialWidth(
   return Math.min(max, Math.max(min, fallback));
 }
 
-function readInitialChatId(): string | null {
-  if (typeof window === 'undefined') return null;
-  const fromQuery = new URLSearchParams(window.location.search).get('chat');
-  if (fromQuery) return fromQuery;
-  try {
-    return window.localStorage.getItem(ACTIVE_CHAT_STORAGE_KEY);
-  } catch {
-    return null;
-  }
-}
-
-function persistActiveChatId(chatId: string | null): void {
-  if (typeof window === 'undefined') return;
-  const url = new URL(window.location.href);
-  try {
-    if (chatId) {
-      url.searchParams.set('chat', chatId);
-      window.localStorage.setItem(ACTIVE_CHAT_STORAGE_KEY, chatId);
-    } else {
-      url.searchParams.delete('chat');
-      window.localStorage.removeItem(ACTIVE_CHAT_STORAGE_KEY);
-    }
-  } catch {
-    // Ignore storage write issues
-  }
-  window.history.replaceState({}, '', url.toString());
-}
-
 function isSameSandboxState(a: SandboxDto | null, b: SandboxDto | null): boolean {
   if (a === b) return true;
   if (!a || !b) return false;
@@ -131,7 +107,6 @@ function isSameSandboxState(a: SandboxDto | null, b: SandboxDto | null): boolean
   );
 }
 
-const EMPTY_CHATS: ChatSummaryDto[] = [];
 const EMPTY_FILES: WorkspaceFileNode[] = [];
 
 export interface AppProps {
@@ -142,7 +117,9 @@ export function App({ queryClient }: AppProps = {}) {
   const [client] = useState(() => queryClient ?? createAppQueryClient());
   return (
     <QueryClientProvider client={client}>
-      <AppWorkspace />
+      <ChatsProvider>
+        <AppWorkspace />
+      </ChatsProvider>
     </QueryClientProvider>
   );
 }
@@ -150,10 +127,19 @@ export function App({ queryClient }: AppProps = {}) {
 function AppWorkspace() {
   const queryClient = useQueryClient();
   const { preference, resolvedTheme, setPreference } = useTheme();
+  const {
+    chats,
+    chatsQuery,
+    activeChatId,
+    validActiveChatId,
+    setActiveChatId,
+    selectChat,
+    notifyTurnStarted,
+    notifyTurnFinished,
+    syncChatDetail,
+    syncChatSandboxStatus,
+  } = useChats();
 
-  const [activeChatId, setActiveChatId] = useState<string | null>(() =>
-    readInitialChatId(),
-  );
   const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [dismissedQueryError, setDismissedQueryError] = useState(false);
@@ -364,40 +350,11 @@ function AppWorkspace() {
     staleTime: 60_000,
   });
 
-  const chatsQuery = useQuery({
-    queryKey: queryKeys.chats,
-    queryFn: () => apiClient.listChats(),
-    refetchInterval: (query) => {
-      const list = query.state.data;
-      if (!list) return false;
-      const hasActiveChat = list.some(
-        (c) =>
-          c.activeTurnStatus === 'STARTING_SANDBOX' ||
-          c.activeTurnStatus === 'RUNNING' ||
-          c.activeTurnStatus === 'WAITING_FOR_USER' ||
-          c.sandboxStatus === 'creating' ||
-          c.sandboxStatus === 'warm' ||
-          c.sandboxStatus === 'stopping',
-      );
-      return hasActiveChat ? 2_500 : false;
-    },
-  });
-
   const harnessesInfo = harnessesQuery.data ?? null;
-  const chats = chatsQuery.data ?? EMPTY_CHATS;
-  const validActiveChatId =
-    activeChatId && chats.some((c) => c.id === activeChatId)
-      ? activeChatId
-      : (chats[0]?.id ?? null);
 
-  // Keep activeChatId aligned with fetched chats once the conversation list loads.
   useEffect(() => {
-    if (!chatsQuery.data) return;
-    if (validActiveChatId === activeChatId) return;
-    setActiveChatId(validActiveChatId);
-    persistActiveChatId(validActiveChatId);
     setSelectedFilePath(null);
-  }, [activeChatId, chatsQuery.data, validActiveChatId]);
+  }, [validActiveChatId]);
 
   const chatDetailQuery = useQuery({
     queryKey: queryKeys.chatDetail(validActiveChatId ?? '__none__'),
@@ -411,26 +368,8 @@ function AppWorkspace() {
   useEffect(() => {
     const detailChat = chatDetailQuery.data?.chat;
     if (!detailChat) return;
-    queryClient.setQueryData<ChatSummaryDto[]>(queryKeys.chats, (prev) => {
-      if (!prev) return prev;
-      let changed = false;
-      const next = prev.map((c) => {
-        if (
-          c.id === detailChat.id &&
-          (c.activeTurnStatus !== detailChat.activeTurnStatus ||
-            c.activeTurnId !== detailChat.activeTurnId ||
-            c.sandboxStatus !== detailChat.sandboxStatus ||
-            c.title !== detailChat.title ||
-            c.totalCostUsd !== detailChat.totalCostUsd)
-        ) {
-          changed = true;
-          return detailChat;
-        }
-        return c;
-      });
-      return changed ? next : prev;
-    });
-  }, [chatDetailQuery.data?.chat, queryClient]);
+    syncChatDetail(detailChat);
+  }, [chatDetailQuery.data?.chat, syncChatDetail]);
 
   const sandboxQuery = useQuery({
     queryKey: queryKeys.sandbox(validActiveChatId ?? '__none__'),
@@ -533,19 +472,7 @@ function AppWorkspace() {
             ? { ...prev, sandbox: next }
             : prev,
       );
-      const nextStatus = next?.status ?? null;
-      queryClient.setQueryData<ChatSummaryDto[]>(queryKeys.chats, (prev) => {
-        if (!prev) return prev;
-        let changed = false;
-        const updated = prev.map((c) => {
-          if (c.id === chatId && c.sandboxStatus !== nextStatus) {
-            changed = true;
-            return { ...c, sandboxStatus: nextStatus };
-          }
-          return c;
-        });
-        return changed ? updated : prev;
-      });
+      syncChatSandboxStatus(chatId, next?.status ?? null);
     },
     [queryClient],
   );
@@ -744,17 +671,12 @@ function AppWorkspace() {
       const switched = chatId !== activeChatId || chatDetail?.chat.id !== chatId;
       setActionError(null);
       setDismissedQueryError(false);
-      setActiveChatId(chatId);
-      persistActiveChatId(chatId);
+      selectChat(chatId);
       if (switched) {
         setSelectedFilePath(null);
       }
-      void queryClient.invalidateQueries({ queryKey: queryKeys.chats });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.chatDetail(chatId) });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.sandbox(chatId) });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.previewStatus(chatId) });
     },
-    [activeChatId, chatDetail?.chat.id, queryClient],
+    [activeChatId, chatDetail?.chat.id, selectChat],
   );
 
   const handleCreateChat = useCallback(async () => {
@@ -787,24 +709,15 @@ function AppWorkspace() {
     [fileContentQuery, selectedFilePath, validActiveChatId],
   );
 
+  const handleTurnStart = useCallback(() => {
+    if (!validActiveChatId) return;
+    notifyTurnStarted(validActiveChatId);
+  }, [notifyTurnStarted, validActiveChatId]);
+
   const handleTurnFinished = useCallback(async () => {
     if (!validActiveChatId) return;
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: queryKeys.chats }),
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.chatDetail(validActiveChatId),
-      }),
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.sandbox(validActiveChatId),
-      }),
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.workspaceFiles(validActiveChatId),
-      }),
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.previewStatus(validActiveChatId),
-      }),
-    ]);
-  }, [queryClient, validActiveChatId]);
+    await notifyTurnFinished(validActiveChatId);
+  }, [notifyTurnFinished, validActiveChatId]);
 
   const handleToolActivity = useCallback(() => {
     if (!validActiveChatId) return;
@@ -1151,6 +1064,7 @@ function AppWorkspace() {
               activeTurn={chatDetail.activeTurn}
               initialMessages={initialUiMessages}
               apiConfigured={apiConfigured}
+              onTurnStart={handleTurnStart}
               onTurnFinished={handleTurnFinished}
               onToolActivity={handleToolActivity}
               onHarnessSettingsChange={handleHarnessSettingsChange}

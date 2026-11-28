@@ -6,6 +6,7 @@ import {
 } from '@agent-workspace/shared';
 import {
   Check,
+  Loader2,
   MessageSquare,
   MoreHorizontal,
   Pencil,
@@ -26,6 +27,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip';
+import { useOptionalChats } from '@/contexts/ChatsContext';
 import { formatSandboxStatusLabel } from '@/lib/humanize';
 import { cn } from '@/lib/utils';
 import { ConfirmDialog } from './ConfirmDialog';
@@ -33,6 +35,7 @@ import { ConfirmDialog } from './ConfirmDialog';
 interface ChatSidebarProps {
   chats: ChatSummaryDto[];
   activeChatId: string | null;
+  unreadChatIds?: ReadonlySet<string>;
   creating: boolean;
   loading?: boolean;
   onSelectChat: (chatId: string) => void;
@@ -59,6 +62,7 @@ function sandboxDotClass(status: SandboxStatus | null): string {
 export function ChatSidebar({
   chats,
   activeChatId,
+  unreadChatIds,
   creating,
   loading = false,
   onSelectChat,
@@ -66,6 +70,8 @@ export function ChatSidebar({
   onRenameChat,
   onDeleteChat,
 }: ChatSidebarProps) {
+  const chatsCtx = useOptionalChats();
+  const resolvedUnreadIds = unreadChatIds ?? chatsCtx?.unreadChatIds;
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftTitle, setDraftTitle] = useState('');
   const [pendingDeleteChat, setPendingDeleteChat] = useState<ChatSummaryDto | null>(null);
@@ -187,7 +193,7 @@ export function ChatSidebar({
                         </button>
                       </form>
                     ) : (
-                      <div className="flex items-start justify-between gap-1.5">
+                      <div className="flex items-stretch justify-between gap-1.5">
                         <button
                           type="button"
                           onClick={() => onSelectChat(chat.id)}
@@ -240,12 +246,6 @@ export function ChatSidebar({
                               </span>
                             )}
 
-                            {chat.activeTurnStatus === 'RUNNING' && (
-                              <span className="inline-flex shrink-0 whitespace-nowrap items-center rounded-full bg-primary/12 px-2 py-0.5 text-[10px] font-medium text-primary">
-                                Working
-                              </span>
-                            )}
-
                             {chat.activeTurnStatus === 'WAITING_FOR_USER' && (
                               <span className="inline-flex shrink-0 whitespace-nowrap items-center rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
                                 Needs reply
@@ -254,44 +254,87 @@ export function ChatSidebar({
                           </div>
                         </button>
 
-                        <DropdownMenu>
-                          <DropdownMenuTrigger asChild>
-                            <button
-                              type="button"
-                              aria-label={`Actions for ${chat.title}`}
-                              onClick={(e) => e.stopPropagation()}
-                              className="inline-flex size-6.5 shrink-0 items-center justify-center rounded-full text-muted-foreground opacity-0 transition-all duration-150 hover:bg-accent hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100 data-[state=open]:bg-accent data-[state=open]:text-foreground data-[state=open]:opacity-100"
+                        <div className="flex shrink-0 flex-col items-end justify-between">
+                          <DropdownMenu>
+                            <DropdownMenuTrigger asChild>
+                              <button
+                                type="button"
+                                aria-label={`Actions for ${chat.title}`}
+                                onClick={(e) => e.stopPropagation()}
+                                className="inline-flex size-6.5 shrink-0 items-center justify-center rounded-full text-muted-foreground opacity-0 transition-all duration-150 hover:bg-accent hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100 data-[state=open]:bg-accent data-[state=open]:text-foreground data-[state=open]:opacity-100"
+                              >
+                                <MoreHorizontal className="size-3.5" aria-hidden="true" />
+                              </button>
+                            </DropdownMenuTrigger>
+                            <DropdownMenuContent
+                              align="end"
+                              sideOffset={4}
+                              className="w-36"
+                              onCloseAutoFocus={(e) => e.preventDefault()}
                             >
-                              <MoreHorizontal className="size-3.5" aria-hidden="true" />
-                            </button>
-                          </DropdownMenuTrigger>
-                          <DropdownMenuContent
-                            align="end"
-                            sideOffset={4}
-                            className="w-36"
-                            onCloseAutoFocus={(e) => e.preventDefault()}
-                          >
-                            <DropdownMenuItem
-                              onSelect={() => {
-                                startRename(chat);
-                              }}
-                              className="gap-2 text-xs"
-                            >
-                              <Pencil className="size-3.5 text-muted-foreground" aria-hidden="true" />
-                              <span>Rename</span>
-                            </DropdownMenuItem>
-                            <DropdownMenuSeparator />
-                            <DropdownMenuItem
-                              onSelect={() => {
-                                setPendingDeleteChat(chat);
-                              }}
-                              className="gap-2 text-xs text-destructive focus:bg-destructive/12 focus:text-destructive"
-                            >
-                              <Trash2 className="size-3.5" aria-hidden="true" />
-                              <span>Delete</span>
-                            </DropdownMenuItem>
-                          </DropdownMenuContent>
-                        </DropdownMenu>
+                              <DropdownMenuItem
+                                onSelect={() => {
+                                  startRename(chat);
+                                }}
+                                className="gap-2 text-xs"
+                              >
+                                <Pencil className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                                <span>Rename</span>
+                              </DropdownMenuItem>
+                              <DropdownMenuSeparator />
+                              <DropdownMenuItem
+                                onSelect={() => {
+                                  setPendingDeleteChat(chat);
+                                }}
+                                className="gap-2 text-xs text-destructive focus:bg-destructive/12 focus:text-destructive"
+                              >
+                                <Trash2 className="size-3.5" aria-hidden="true" />
+                                <span>Delete</span>
+                              </DropdownMenuItem>
+                            </DropdownMenuContent>
+                          </DropdownMenu>
+
+                          <div className="flex h-4 items-center justify-end pr-1">
+                            {(chat.activeTurnStatus === 'STARTING_SANDBOX' ||
+                              chat.activeTurnStatus === 'RUNNING') ? (
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <span
+                                    role="status"
+                                    aria-label="Working"
+                                    className="inline-flex items-center justify-center text-primary"
+                                  >
+                                    <Loader2
+                                      className="size-3.5 animate-spin"
+                                      aria-hidden="true"
+                                    />
+                                  </span>
+                                </TooltipTrigger>
+                                <TooltipContent side="bottom">
+                                  Working…
+                                </TooltipContent>
+                              </Tooltip>
+                            ) : resolvedUnreadIds?.has(chat.id) ? (
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <span
+                                    role="status"
+                                    aria-label="New reply"
+                                    className="inline-flex items-center justify-center"
+                                  >
+                                    <span
+                                      className="inline-block size-2 rounded-full bg-primary"
+                                      aria-hidden="true"
+                                    />
+                                  </span>
+                                </TooltipTrigger>
+                                <TooltipContent side="bottom">
+                                  New reply
+                                </TooltipContent>
+                              </Tooltip>
+                            ) : null}
+                          </div>
+                        </div>
                       </div>
                     )}
                   </div>

@@ -72,4 +72,39 @@ describe('ChatSidebar', () => {
     expect(html).toContain('Needs reply');
     expect(html).toContain('[@media(hover:none)]:opacity-100');
   });
+
+  it('renders bottom-right progress spinner for in-progress turns and unread dot for inactive finished chats', () => {
+    const html = renderToStaticMarkup(
+      <TooltipProvider>
+        <ChatSidebar
+          chats={[
+            {
+              ...baseChat,
+              id: '11111111-1111-4111-8111-111111111111',
+              title: 'Starting Turn',
+              activeTurnStatus: 'STARTING_SANDBOX',
+            },
+            {
+              ...baseChat,
+              id: '22222222-2222-4222-8222-222222222222',
+              title: 'Finished Background Chat',
+              activeTurnStatus: null,
+            },
+          ]}
+          activeChatId="11111111-1111-4111-8111-111111111111"
+          unreadChatIds={new Set(['22222222-2222-4222-8222-222222222222'])}
+          creating={false}
+          onSelectChat={vi.fn()}
+          onCreateChat={vi.fn()}
+          onRenameChat={vi.fn()}
+          onDeleteChat={vi.fn()}
+        />
+      </TooltipProvider>,
+    );
+
+    expect(html).toContain('aria-label="Working"');
+    expect(html).toContain('animate-spin');
+    expect(html).toContain('aria-label="New reply"');
+    expect(html).not.toContain('>Working<');
+  });
 });

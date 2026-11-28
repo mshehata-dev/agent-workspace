@@ -82,6 +82,7 @@ import {
   HoverCardContent,
   HoverCardTrigger,
 } from '@/components/ui/hover-card';
+import { useOptionalChats } from '@/contexts/ChatsContext';
 import { apiClient } from '@/lib/api';
 import {
   formatCompactTokens,
@@ -98,6 +99,7 @@ interface ChatPaneProps {
   activeTurn: TurnDto | null;
   initialMessages: UIMessage[];
   apiConfigured: boolean;
+  onTurnStart?: () => void;
   onTurnFinished: () => Promise<void> | void;
   onToolActivity: () => void;
   onHarnessSettingsChange: (harness: HarnessId, model: string) => Promise<void> | void;
@@ -573,10 +575,12 @@ function ChatPaneInner({
   activeTurn,
   initialMessages,
   apiConfigured,
+  onTurnStart,
   onTurnFinished,
   onToolActivity,
   onHarnessSettingsChange,
 }: ChatPaneProps) {
+  const chatsCtx = useOptionalChats();
   const promptController = usePromptInputController();
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const [harness, setHarness] = useState<HarnessId>(chat.defaultHarness);
@@ -592,6 +596,8 @@ function ChatPaneInner({
     model: chat.defaultModel,
   });
 
+  const onTurnStartRef = useRef(onTurnStart);
+  onTurnStartRef.current = onTurnStart;
   const onTurnFinishedRef = useRef(onTurnFinished);
   onTurnFinishedRef.current = onTurnFinished;
   const onToolActivityRef = useRef(onToolActivity);
@@ -739,6 +745,8 @@ function ChatPaneInner({
     setComposerError(null);
     if (error) clearError();
     pendingRollbackRef.current = messagesRef.current;
+    chatsCtx?.notifyTurnStarted(chat.id);
+    onTurnStartRef.current?.();
 
     try {
       await sendMessage(
@@ -799,6 +807,8 @@ function ChatPaneInner({
         answers,
       },
     });
+    chatsCtx?.notifyTurnStarted(chat.id);
+    onTurnStartRef.current?.();
     await sendMessage(undefined, { body: { ...latestSelectionRef.current } });
   };
 
